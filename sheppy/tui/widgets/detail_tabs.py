@@ -356,14 +356,15 @@ class ParamFields(Vertical):
         self.display = False
         self.set_timer(self.REST, partial(self._mount_rows, self._pending))
 
-    def _mount_rows(self, rows: list) -> None:
+    async def _mount_rows(self, rows: list) -> None:
         # A fired timer's callback is already queued, and stop() can't take
         # it back: rows the cursor has left must not mount.
         if rows is not self._pending:
             return
         self._rows, self._pending = rows, None
-        self.display = True
-        self.refresh(recompose=True)
+        await self.recompose()          # shown only once the old rows are gone
+        if self._pending is None:
+            self.display = True
 
     def compose(self):
         if self._rows:
@@ -371,11 +372,11 @@ class ParamFields(Vertical):
         yield from self._rows
 
     def focus_first(self) -> None:
-        if self._pending is not None:   # editing before the cursor rested
-            self._mount_rows(self._pending)
-        rows = self._rows
-        # call_next runs after a recompose show() queued has mounted the
-        # rows; skip it if another node's rows came in the meantime
-        self.call_next(lambda: rows and rows is self._rows
-                       and self._pending is None
-                       and rows[0].query_one(Input).focus())
+        # editing before the cursor rested mounts the rows at once
+        self.call_next(self._focus_first,
+                       self._rows if self._pending is None else self._pending)
+
+    async def _focus_first(self, rows: list) -> None:
+        await self._mount_rows(rows)
+        if rows and rows is self._rows and self._pending is None:
+            rows[0].query_one(Input).focus()

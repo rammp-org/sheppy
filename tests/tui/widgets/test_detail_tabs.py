@@ -109,7 +109,7 @@ async def test_a_left_nodes_fired_build_mounts_nothing(monkeypatch):
         fields.show("a", {"rate": 1}, {"rate": 1})
         left = fields._pending
         fields.show("b", {"rate": 1}, {"rate": 1})
-        fields._mount_rows(left)        # a's timer fired before b came
+        await fields._mount_rows(left)  # a's timer fired before b came
         await pilot.pause()
         assert not app.query(ParamRow) and not fields.display
 
