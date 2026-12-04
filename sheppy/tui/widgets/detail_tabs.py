@@ -378,5 +378,6 @@ class ParamFields(Vertical):
 
     async def _focus_first(self, rows: list) -> None:
         await self._mount_rows(rows)
-        if rows and rows is self._rows and self._pending is None:
+        if (rows and rows is self._rows and self._pending is None
+                and rows[0].is_mounted):   # not if the pane went meanwhile
             rows[0].query_one(Input).focus()

@@ -126,6 +126,22 @@ async def test_moving_on_before_the_edit_focus_lands(monkeypatch):
         assert not isinstance(app.focused, Input)
 
 
+async def test_pane_removed_while_the_edit_focus_waits(monkeypatch):
+    monkeypatch.setattr(ParamFields, "REST", 60)
+    app = _Harness()
+    async with app.run_test() as pilot:
+        fields = app.query_one(ParamFields)
+        fields.show("a", {"rate": 1}, {"rate": 1})
+        recompose = fields.recompose
+
+        async def removed_meanwhile():
+            fields.parent.remove_children([fields])  # e.g. the app exits
+            await recompose()           # mounts nothing: the pane is going
+        fields.recompose = removed_meanwhile
+        fields.focus_first()
+        await pilot.pause()             # used to raise NoMatches
+
+
 def test_a_long_key_pushes_only_its_own_value():
     long = "qos_overrides./tf_static.subscription.durability"
     short, longer = _param_keys({"use_sim_time": True, long: "x"})
