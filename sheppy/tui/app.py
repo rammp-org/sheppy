@@ -84,6 +84,7 @@ class SheppyApp(App):
         self._runtime_warnings: list = []
         self._client = client
         self.actual: dict = {}
+        self._refresh_queued = False
         self.daemon_connected = False
         self._connect_lock = asyncio.Lock()
         self._current_orphan: "str | None" = None
@@ -205,6 +206,14 @@ class SheppyApp(App):
         if event.get("event") != "status":
             return
         self.actual[event["node"]] = event
+        # sheppyd sends one event per node each usage tick: refresh once
+        # for the burst, not once per event (#259).
+        if not self._refresh_queued:
+            self._refresh_queued = True
+            self.call_later(self._refresh_queued_runtime)
+
+    def _refresh_queued_runtime(self) -> None:
+        self._refresh_queued = False
         self._refresh_runtime()
 
     # ---- runtime view -------------------------------------------------------
