@@ -1,4 +1,5 @@
 import time
+from functools import partial
 
 import yaml
 
@@ -335,20 +336,35 @@ class ParamFields(Vertical):
     """The selected alternative's params as ParamRows."""
 
     DEFAULT_CSS = "ParamFields { height: auto; }"
+    REST = 0.1      # seconds the cursor rests before new rows are mounted
 
     def __init__(self) -> None:
         super().__init__()
-        self._rows: list = []
+        self._rows: list = []           # mounted
+        self._pending = None            # waiting on REST to be mounted
 
     def show(self, node: str, params: dict, manifest: dict) -> None:
-        if [(r.node, r.param) for r in self._rows] == \
-                [(node, k) for k in params]:
-            for r in self._rows:        # in place, so a focused field stays
+        rows = self._rows if self._pending is None else self._pending
+        if [(r.node, r.param) for r in rows] == [(node, k) for k in params]:
+            for r in rows:              # in place, so a focused field stays
                 r.set(params[r.param], manifest[r.param])
             return
-        self._rows = [ParamRow(node, k, key, v, manifest[k]) for (k, v), key
-                      in zip(params.items(), _param_keys(params))]
-        self.refresh(recompose=True)
+        # A row is four widgets, ~5 ms a param to mount: mount them once the
+        # cursor rests, not for every node it passes (#261).
+        self._pending = [ParamRow(node, k, key, v, manifest[k]) for (k, v), key
+                         in zip(params.items(), _param_keys(params))]
+        self.display = False
+        self.set_timer(self.REST, partial(self._mount_rows, self._pending))
+
+    async def _mount_rows(self, rows: list) -> None:
+        # A fired timer's callback is already queued, and stop() can't take
+        # it back: rows the cursor has left must not mount.
+        if rows is not self._pending:
+            return
+        self._rows, self._pending = rows, None
+        await self.recompose()          # shown only once the old rows are gone
+        if self._pending is None:
+            self.display = True
 
     def compose(self):
         if self._rows:
@@ -356,6 +372,12 @@ class ParamFields(Vertical):
         yield from self._rows
 
     def focus_first(self) -> None:
-        # call_next runs after a recompose show() queued has mounted the rows
-        self.call_next(
-            lambda: self._rows and self._rows[0].query_one(Input).focus())
+        # editing before the cursor rested mounts the rows at once
+        self.call_next(self._focus_first,
+                       self._rows if self._pending is None else self._pending)
+
+    async def _focus_first(self, rows: list) -> None:
+        await self._mount_rows(rows)
+        if (rows and rows is self._rows and self._pending is None
+                and rows[0].is_mounted):   # not if the pane went meanwhile
+            rows[0].query_one(Input).focus()
