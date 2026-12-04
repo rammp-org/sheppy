@@ -153,10 +153,10 @@ async def test_converge_all_keeps_an_event_newer_than_its_status_reply():
         if op == "status":
             fake.push(payload("camera", "crashed", alt="realsense"))
         return reply
-    fake.request = request_then_crash
     app = make_app(fake)
     async with app.run_test() as pilot:
         await pilot.pause()
+        fake.request = request_then_crash     # Apply All's request only
         await pilot.press("L")
         await pilot.pause()
         assert app.actual["camera"]["state"] == "crashed"
