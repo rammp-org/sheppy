@@ -1,4 +1,5 @@
 from textual.app import ComposeResult
+from textual.widgets import Label
 from sheppy.manifest import Node, Alternative
 from sheppy.tui.widgets.node_list import NodeList, RuntimeCell
 from sheppy.tui.widgets import status as st
@@ -104,3 +105,21 @@ async def test_set_orphans_appends_divider_and_rows():
         await nl.set_orphans([])               # idempotent clear
         labels = " ".join(str(l.content) for l in app.query("NodeList Label"))
         assert "ghost" not in labels
+
+
+async def test_set_runtime_leaves_unchanged_labels_alone(monkeypatch):
+    # Re-rendering a label that shows the same text is wasted work on every
+    # usage tick (#259).
+    app = _Harness({})
+    async with app.run_test():
+        nl = app.query_one(NodeList)
+        cells = {"camera": RuntimeCell(st.Status.RUNNING, usage="3% 142M")}
+        nl.set_runtime(cells)
+        updated = []
+        monkeypatch.setattr(Label, "update",
+                            lambda self, text: updated.append(text))
+        nl.set_runtime(cells)
+        assert updated == []
+        nl.set_runtime({"camera": RuntimeCell(st.Status.RUNNING,
+                                              usage="4% 142M")})
+        assert updated == ["4% 142M"]

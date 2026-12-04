@@ -142,8 +142,13 @@ class NodeList(ListView):
         for i, node in enumerate(self._manifest_nodes):
             cell = cells.get(node.name, RuntimeCell(st.Status.UNKNOWN))
             row = self.query_one(f"#node-{i}")
-            row.query_one(".col-status", Label).update(_status_markup(cell))
-            row.query_one(".col-usage", Label).update(cell.usage)
+            for col, text in (
+                (".col-status", _status_markup(cell)),
+                (".col-usage", cell.usage),
+            ):
+                label = row.query_one(col, Label)
+                if label.content != text:
+                    label.update(text)
 
     async def set_orphans(self, orphans: list) -> None:
         # Same orphans as last time (the usual status event): update the

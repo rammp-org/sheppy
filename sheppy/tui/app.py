@@ -84,6 +84,7 @@ class SheppyApp(App):
         self._runtime_warnings: list = []
         self._client = client
         self.actual: dict = {}
+        self._refresh_queued = False
         self.daemon_connected = False
         self._connect_lock = asyncio.Lock()
         self._current_orphan: "str | None" = None
@@ -205,6 +206,14 @@ class SheppyApp(App):
         if event.get("event") != "status":
             return
         self.actual[event["node"]] = event
+        # sheppyd sends one event per node each usage tick: refresh once
+        # for the burst, not once per event (#259).
+        if not self._refresh_queued:
+            self._refresh_queued = True
+            self.call_later(self._refresh_queued_runtime)
+
+    def _refresh_queued_runtime(self) -> None:
+        self._refresh_queued = False
         self._refresh_runtime()
 
     # ---- runtime view -------------------------------------------------------
@@ -375,7 +384,6 @@ class SheppyApp(App):
         reply = await self._request_safely("status")
         if reply is None or not reply.get("ok"):
             return
-        self.actual = reply["nodes"]
         desired, unresolved = {}, set()
         for node in self.manifest.nodes:
             alt = self.state.selected_alt(node.name)
@@ -398,7 +406,9 @@ class SheppyApp(App):
                 unresolved.add(node.name)
                 continue
             desired[node.name] = spec
-        known = {n: p for n, p in self.actual.items()
+        # Not stored in self.actual: an event read with the reply is newer
+        # than it (#259).
+        known = {n: p for n, p in reply["nodes"].items()
                  if self.manifest.node(n) is not None     # orphans excluded
                  and n not in unresolved}
         actions = diff(desired, known)

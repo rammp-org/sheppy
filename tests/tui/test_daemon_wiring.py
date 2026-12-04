@@ -203,6 +203,25 @@ async def test_crash_event_updates_glyph_live():
             str(app.query_one("#node-0 .col-status").content)
 
 
+async def test_burst_of_status_events_refreshes_once():
+    # sheppyd sends one status event per running node each usage tick;
+    # refreshing every row per event made the TUI quadratic in nodes (#259).
+    fake = FakeDaemonClient({"camera": payload("camera", "running")})
+    app = make_app(fake)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        refreshes = []
+        app._refresh_runtime = lambda: refreshes.append(
+            {n: p["state"] for n, p in app.actual.items()})
+        nodes = ("camera", "lidar", "planner")
+        for state in ("crashed", "running"):
+            for n in nodes:
+                fake.push(payload(n, state))
+            await pilot.pause()
+        assert refreshes == [dict.fromkeys(nodes, "crashed"),
+                             dict.fromkeys(nodes, "running")]
+
+
 async def test_drift_marker_when_selection_differs_from_running():
     fake = FakeDaemonClient({"camera": payload("camera", "running",
                                                alt="mock_camera")})
@@ -332,10 +351,6 @@ async def test_reconnecting_registers_the_event_callback_once():
             await pilot.pause()
             assert app.daemon_connected is True
         assert len(fake._callbacks) == 1
-        calls = []
-        app._refresh_runtime = lambda: calls.append(1)
-        fake.push(payload("camera", "crashed"))
-        assert len(calls) == 1
 
 
 async def test_r_with_drift_says_it_restarted_the_running_params():
