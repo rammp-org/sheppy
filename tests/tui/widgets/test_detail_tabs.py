@@ -55,6 +55,7 @@ async def test_selected_params_are_fields_yellow_when_edited():
         dt.show(Node(name="camera", alternatives=[alt]), alt,
                 params={"rate": 30, "frame": "base"})
         await pilot.pause(0.2)     # rows wait for the cursor to rest
+        await pilot.pause()
         rate, frame = app.query(ParamRow)
         assert rate.query_one(Input).value == "30"
         assert frame.query_one(Input).value == '"base"'
@@ -100,6 +101,31 @@ async def test_param_fields_wait_for_the_cursor_to_rest(monkeypatch):
         assert row.node == "b" and app.focused is row.query_one(Input)
 
 
+async def test_a_left_nodes_fired_build_mounts_nothing(monkeypatch):
+    monkeypatch.setattr(ParamFields, "REST", 60)
+    app = _Harness()
+    async with app.run_test() as pilot:
+        fields = app.query_one(ParamFields)
+        fields.show("a", {"rate": 1}, {"rate": 1})
+        left = fields._pending
+        fields.show("b", {"rate": 1}, {"rate": 1})
+        fields._mount_rows(left)        # a's timer fired before b came
+        await pilot.pause()
+        assert not app.query(ParamRow) and not fields.display
+
+
+async def test_moving_on_before_the_edit_focus_lands(monkeypatch):
+    monkeypatch.setattr(ParamFields, "REST", 60)
+    app = _Harness()
+    async with app.run_test() as pilot:
+        fields = app.query_one(ParamFields)
+        fields.show("a", {"rate": 1}, {"rate": 1})
+        fields.focus_first()
+        fields.show("b", {"rate": 1}, {"rate": 1})   # before the focus runs
+        await pilot.pause()                          # used to raise NoMatches
+        assert not isinstance(app.focused, Input)
+
+
 def test_a_long_key_pushes_only_its_own_value():
     long = "qos_overrides./tf_static.subscription.durability"
     short, longer = _param_keys({"use_sim_time": True, long: "x"})
@@ -121,6 +147,7 @@ async def test_footer_shows_param_keys_while_a_field_has_focus():
         app.query_one(DetailTabs).show(Node(name="n", alternatives=[alt]),
                                        alt, params=alt.params)
         await pilot.pause(0.2)     # rows wait for the cursor to rest
+        await pilot.pause()
         footer = app.query_one(StatusFooter)
         def hints():
             return " ".join(" ".join(plain(s).split()) for s in
