@@ -335,10 +335,12 @@ class ParamFields(Vertical):
     """The selected alternative's params as ParamRows."""
 
     DEFAULT_CSS = "ParamFields { height: auto; }"
+    REST = 0.1      # seconds the cursor rests before new rows are built
 
     def __init__(self) -> None:
         super().__init__()
         self._rows: list = []
+        self._build = None      # the timer of a build waiting on REST
 
     def show(self, node: str, params: dict, manifest: dict) -> None:
         if [(r.node, r.param) for r in self._rows] == \
@@ -346,8 +348,18 @@ class ParamFields(Vertical):
             for r in self._rows:        # in place, so a focused field stays
                 r.set(params[r.param], manifest[r.param])
             return
+        # A row is four widgets, ~5 ms a param to mount: build them once the
+        # cursor rests, not for every node it passes (#261).
+        if self._build:
+            self._build.stop()
         self._rows = [ParamRow(node, k, key, v, manifest[k]) for (k, v), key
                       in zip(params.items(), _param_keys(params))]
+        self.display = False
+        self._build = self.set_timer(self.REST, self._mount_rows)
+
+    def _mount_rows(self) -> None:
+        self._build = None
+        self.display = True
         self.refresh(recompose=True)
 
     def compose(self):
@@ -356,6 +368,9 @@ class ParamFields(Vertical):
         yield from self._rows
 
     def focus_first(self) -> None:
+        if self._build:         # editing before the cursor rested
+            self._build.stop()
+            self._mount_rows()
         # call_next runs after a recompose show() queued has mounted the rows
         self.call_next(
             lambda: self._rows and self._rows[0].query_one(Input).focus())

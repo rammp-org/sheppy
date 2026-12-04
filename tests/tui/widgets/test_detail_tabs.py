@@ -54,7 +54,7 @@ async def test_selected_params_are_fields_yellow_when_edited():
                           params={"rate": 10, "frame": "base"})
         dt.show(Node(name="camera", alternatives=[alt]), alt,
                 params={"rate": 30, "frame": "base"})
-        await pilot.pause()
+        await pilot.pause(0.2)     # rows wait for the cursor to rest
         rate, frame = app.query(ParamRow)
         assert rate.query_one(Input).value == "30"
         assert frame.query_one(Input).value == '"base"'
@@ -83,6 +83,23 @@ async def test_selected_params_are_fields_yellow_when_edited():
             theme["warning"])                       # still yellow, focused
 
 
+async def test_param_fields_wait_for_the_cursor_to_rest(monkeypatch):
+    # A row is four widgets; building them for every node the cursor
+    # passed made moving through the list slow (#261).
+    monkeypatch.setattr(ParamFields, "REST", 60)
+    app = _Harness()
+    async with app.run_test() as pilot:
+        fields = app.query_one(ParamFields)
+        for node in ("a", "b"):
+            fields.show(node, {"rate": 1}, {"rate": 1})
+            await pilot.pause()
+        assert not app.query(ParamRow) and not fields.display
+        fields.focus_first()                    # p edits at once
+        await pilot.pause()
+        row = app.query_one(ParamRow)
+        assert row.node == "b" and app.focused is row.query_one(Input)
+
+
 def test_a_long_key_pushes_only_its_own_value():
     long = "qos_overrides./tf_static.subscription.durability"
     short, longer = _param_keys({"use_sim_time": True, long: "x"})
@@ -103,7 +120,7 @@ async def test_footer_shows_param_keys_while_a_field_has_focus():
                           params={"rate": 10, "frame": "base"})
         app.query_one(DetailTabs).show(Node(name="n", alternatives=[alt]),
                                        alt, params=alt.params)
-        await pilot.pause()
+        await pilot.pause(0.2)     # rows wait for the cursor to rest
         footer = app.query_one(StatusFooter)
         def hints():
             return " ".join(" ".join(plain(s).split()) for s in

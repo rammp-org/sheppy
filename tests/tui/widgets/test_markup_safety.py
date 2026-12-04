@@ -82,7 +82,7 @@ async def test_params_with_markup_render_literally():
                              "params": {f"k{BAD}": f"v{BAD}"}}},
                         [], True, drift=f"x{BAD}",
                         selected={f"k{BAD}": "w"})    # a changed param
-        await pilot.pause()
+        await pilot.pause(0.2)     # rows wait for the cursor to rest
         row = app.query_one(ParamRow)            # the selected alternative
         assert str(row.query_one(".param-key").content).strip() == f"k{BAD}"
         assert BAD in plain(row.query_one(".param-note"))
