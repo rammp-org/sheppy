@@ -211,11 +211,15 @@ async def test_burst_of_status_events_refreshes_once():
     async with app.run_test() as pilot:
         await pilot.pause()
         refreshes = []
-        app._refresh_runtime = lambda: refreshes.append(1)
-        for n in ("camera", "lidar", "planner"):
-            fake.push(payload(n, "running"))
-        await pilot.pause()
-        assert len(refreshes) == 1
+        app._refresh_runtime = lambda: refreshes.append(
+            {n: p["state"] for n, p in app.actual.items()})
+        nodes = ("camera", "lidar", "planner")
+        for state in ("crashed", "running"):
+            for n in nodes:
+                fake.push(payload(n, state))
+            await pilot.pause()
+        assert refreshes == [dict.fromkeys(nodes, "crashed"),
+                             dict.fromkeys(nodes, "running")]
 
 
 async def test_drift_marker_when_selection_differs_from_running():

@@ -4,6 +4,7 @@ import pytest
 from sheppy.manifest import load_manifest
 from sheppy.tui.app import SheppyApp
 from sheppy.tui.daemon_modals import ConvergeModal
+from sheppy.tui.widgets import status as st
 from tests.tui._fake_daemon import FakeDaemonClient, payload
 
 MANIFEST = "examples/cockpit-demo.yaml"
@@ -138,6 +139,29 @@ async def test_converge_all_when_converged_warns():
         await pilot.pause()
         assert not isinstance(app.screen, ConvergeModal)
         assert any("already converged" in w for w in app._runtime_warnings)
+
+
+async def test_converge_all_keeps_an_event_newer_than_its_status_reply():
+    # A crash event read with the status reply is newer than the reply;
+    # Apply All must not put the older "running" back (#259).
+    fake = FakeDaemonClient({"camera": payload("camera", "running",
+                                               alt="realsense")})
+    request = fake.request
+
+    async def request_then_crash(op, **kw):
+        reply = await request(op, **kw)
+        if op == "status":
+            fake.push(payload("camera", "crashed", alt="realsense"))
+        return reply
+    fake.request = request_then_crash
+    app = make_app(fake)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("L")
+        await pilot.pause()
+        assert app.actual["camera"]["state"] == "crashed"
+        assert st.glyph(st.Status.CRASHED) in \
+            str(app.query_one("#node-0 .col-status").content)
 
 
 async def test_converge_all_leaves_orphans_alone():

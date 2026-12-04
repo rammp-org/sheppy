@@ -384,7 +384,6 @@ class SheppyApp(App):
         reply = await self._request_safely("status")
         if reply is None or not reply.get("ok"):
             return
-        self.actual = reply["nodes"]
         desired, unresolved = {}, set()
         for node in self.manifest.nodes:
             alt = self.state.selected_alt(node.name)
@@ -407,7 +406,9 @@ class SheppyApp(App):
                 unresolved.add(node.name)
                 continue
             desired[node.name] = spec
-        known = {n: p for n, p in self.actual.items()
+        # Not stored in self.actual: an event read with the reply is newer
+        # than it (#259).
+        known = {n: p for n, p in reply["nodes"].items()
                  if self.manifest.node(n) is not None     # orphans excluded
                  and n not in unresolved}
         actions = diff(desired, known)
