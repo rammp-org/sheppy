@@ -127,20 +127,27 @@ the reason as the only line in that run's log.
 A stop sends `SIGINT` to the child's whole process group (this is what
 `ros2 launch` expects for a clean shutdown), waits `stop_grace` seconds, then
 escalates to `SIGTERM`, waits `kill_grace` seconds, and finally `SIGKILL`.
-Each child leads its own process group, so the entire process tree is
-signalled — not just the direct child.
+Each child starts its own session and leads its own process group, so the
+entire process tree is signalled — not just the direct child.
 
 A stop is not finished when the direct child exits; it is finished when the
-whole process group is empty. If the child dies on `SIGINT` but a helper it
+child's whole session is empty. If the child dies on `SIGINT` but a helper it
 spawned (a camera pipeline, a serial bridge) ignores the signal and lives on,
-the escalation continues against the group — `SIGTERM`, then `SIGKILL` —
+the escalation continues against the session — `SIGTERM`, then `SIGKILL` —
 until nothing in it remains or the grace budget is spent. A stop, restart,
 or relaunch of a running node waits for this.
+
+Some launchers move a child into a process group of its own: `xinit` does
+this for its client, and so does a shell with job control (`bash -i`,
+`set -m`). That child gets no `SIGINT` from sheppy, so the launcher can stop
+it in its own order. If it is still running after `stop_grace`, it gets
+`SIGTERM` and then `SIGKILL` like any other helper. A process that leaves the
+session (`setsid`, a daemon that double-forks) is not tracked or stopped.
 
 A crashed node can leave helpers behind in the same way: the child exits on
 its own, but a helper it spawned is still running. A stop, restart, or
 relaunch of a crashed node first runs the same escalation against whatever
-is left of its process group, as long as a helper that was running when the
+is left of its session, as long as a helper that was running when the
 node crashed is still alive. Clearing them out does not change the node's
 state: the run is still reported as **crashed**.
 
