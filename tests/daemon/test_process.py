@@ -186,8 +186,10 @@ async def test_stop_waits_for_and_kills_a_child_in_its_own_group(tmp_path):
              "print(os.getpid(), flush=True)\n"
              "time.sleep(30)\n")
     code = ("import os, signal, subprocess, sys, time\n"
-            f"p = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {child!r}],\n"
+            "                     stdout=subprocess.PIPE)\n"
             "try:\n"
+            "    print(p.stdout.readline().decode(), end='', flush=True)\n"
             "    time.sleep(30)\n"
             "except KeyboardInterrupt:\n"
             "    os.killpg(p.pid, signal.SIGHUP)\n")

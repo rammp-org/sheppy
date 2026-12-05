@@ -150,7 +150,9 @@ class Supervised:
         deadline = time.monotonic() + grace
         if not await self._exited_within(grace):
             return False
-        while self._session_groups():
+        # Scan twice: a member can fork and exit between one scan's listing
+        # of /proc and its read of that member's stat.
+        while self._session_groups() or self._session_groups():
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.05)
