@@ -123,18 +123,11 @@ class Supervised:
             return False
 
     def _session_groups(self, started_by: "int | None" = None) -> set:
-        """The process groups in the leader's session (sid == pid: it was
-        spawned with start_new_session). A group is wholly inside one
-        session, so signalling these signals the session. A child that
-        leaves the leader's group with setpgid (xinit's client) stays in
-        it; one that calls setsid does not (#265).
-
-        With started_by, only groups with a member started at or before
-        that tick. Once the session empties, the kernel may give its pid
-        to a new process whose own session has the same sid; everything in
-        it started after our leader exited, so it is never signalled
-        (#163). A session whose pre-exit members are all gone is left
-        alone, even if a process they forked later is still in it."""
+        """The process groups in the leader's session (sid == pid), which
+        keeps a child that left the group with setpgid, like xinit's
+        client (#265). With started_by, only groups with a member started
+        by that tick: once the session empties its pid may lead a new,
+        unrelated session, which must never be signalled (#163)."""
         groups = set()
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -144,8 +137,7 @@ class Supervised:
                     fields = f.read().rsplit(b")", 1)[1].split()
             except OSError:            # it just exited
                 continue
-            pgid, sid = int(fields[2]), int(fields[3])
-            started = int(fields[19])
+            pgid, sid, started = int(fields[2]), int(fields[3]), int(fields[19])
             if sid == self.pid and (started_by is None
                                     or started <= started_by):
                 groups.add(pgid)

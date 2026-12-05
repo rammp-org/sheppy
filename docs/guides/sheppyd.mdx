@@ -138,11 +138,11 @@ until nothing in it remains or the grace budget is spent. A stop, restart,
 or relaunch of a running node waits for this.
 
 Some launchers move a child into a process group of its own: `xinit` does
-this for its client, and so does a shell with job control (`bash -i`,
-`set -m`). That child gets no `SIGINT` from sheppy, so the launcher can stop
+this for its client, and so does a shell script that turns on job control
+(`set -m`). That child gets no `SIGINT` from sheppy, so the launcher can stop
 it in its own order. If it is still running after `stop_grace`, it gets
 `SIGTERM` and then `SIGKILL` like any other helper. A process that leaves the
-session (`setsid`, a daemon that double-forks) is not tracked or stopped.
+session (`setsid`, or a daemon that calls it) is not tracked or stopped.
 
 A crashed node can leave helpers behind in the same way: the child exits on
 its own, but a helper it spawned is still running. A stop, restart, or
