@@ -127,20 +127,25 @@ class Supervised:
         keeps a child that left the group with setpgid, like xinit's
         client (#265). With started_by, only groups with a member started
         by that tick: once the session empties its pid may lead a new,
-        unrelated session, which must never be signalled (#163)."""
+        unrelated session, which must never be signalled (#163).
+
+        Scans twice: a member can fork and exit between one scan's listing
+        of /proc and its read of that member's stat, hiding its child."""
         groups = set()
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                with open(f"/proc/{entry}/stat", "rb") as f:
-                    fields = f.read().rsplit(b")", 1)[1].split()
-            except OSError:            # it just exited
-                continue
-            pgid, sid, started = int(fields[2]), int(fields[3]), int(fields[19])
-            if sid == self.pid and (started_by is None
-                                    or started <= started_by):
-                groups.add(pgid)
+        for _ in range(2):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as f:
+                        fields = f.read().rsplit(b")", 1)[1].split()
+                except OSError:            # it just exited
+                    continue
+                pgid, sid = int(fields[2]), int(fields[3])
+                started = int(fields[19])
+                if sid == self.pid and (started_by is None
+                                        or started <= started_by):
+                    groups.add(pgid)
         return groups
 
     async def _session_gone_within(self, grace: float) -> bool:
@@ -150,9 +155,7 @@ class Supervised:
         deadline = time.monotonic() + grace
         if not await self._exited_within(grace):
             return False
-        # Scan twice: a member can fork and exit between one scan's listing
-        # of /proc and its read of that member's stat.
-        while self._session_groups() or self._session_groups():
+        while self._session_groups():
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.05)
