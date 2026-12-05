@@ -77,25 +77,28 @@ class Supervised:
         if self.pid is None:
             return
         if self._exited.is_set():
-            # The leader is gone, but a helper in its group may have
+            # The leader is gone, but a helper in its session may have
             # outlived a crash and still hold the hardware (#163). Clear it
             # out with the same escalation; the run's state stays as it is.
-            if not self._old_group_alive():
+            if not self._session_groups(self._exit_ticks):
                 return
         else:
             self._stop_requested = True
             self._set(STOPPING)
-        escalation = ((signal.SIGINT, self._cfg.stop_grace),
-                      (signal.SIGTERM, self._cfg.kill_grace))
-        for sig, grace in escalation:
-            self._signal_group(sig)
-            if await self._group_gone_within(grace):
-                return
-        self._signal_group(signal.SIGKILL)
+        # SIGINT goes to the leader's group only, so a leader that stops
+        # children it moved to their own group (xinit) can do so in order.
+        # Anything left in the session after stop_grace is escalated (#265).
+        self._signal({self.pid}, signal.SIGINT)
+        if await self._session_gone_within(self._cfg.stop_grace):
+            return
+        self._signal(self._session_groups(), signal.SIGTERM)
+        if await self._session_gone_within(self._cfg.kill_grace):
+            return
+        self._signal(self._session_groups(), signal.SIGKILL)
         await self._exited.wait()
         # SIGKILL can't be ignored; anything left is only waiting to be
         # reaped. Don't hold the node's lock forever if that never happens.
-        await self._group_gone_within(self._cfg.kill_grace)
+        await self._session_gone_within(self._cfg.kill_grace)
 
     def cancel_start(self) -> None:
         """Abort a start still in progress. Spawning a child returns at
@@ -104,11 +107,13 @@ class Supervised:
     async def wait(self) -> None:
         await self._exited.wait()
 
-    def _signal_group(self, sig: int) -> None:
-        try:
-            os.killpg(self.pid, sig)       # pgid == pid (new session)
-        except (ProcessLookupError, PermissionError):
-            pass
+    @staticmethod
+    def _signal(groups, sig: int) -> None:
+        for pgid in groups:
+            try:
+                os.killpg(pgid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
 
     async def _exited_within(self, grace: float) -> bool:
         try:
@@ -117,47 +122,40 @@ class Supervised:
         except asyncio.TimeoutError:
             return False
 
-    def _group_alive(self) -> bool:
-        try:
-            os.killpg(self.pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # EPERM: every remaining member belongs to another uid (a helper
-            # started via sudo). It exists but we can't signal it; treat it
-            # as alive and let the escalation run out its grace.
-            return True
+    def _session_groups(self, started_by: "int | None" = None) -> set:
+        """The process groups in the leader's session (sid == pid), which
+        keeps a child that left the group with setpgid, like xinit's
+        client (#265). With started_by, only groups with a member started
+        by that tick: once the session empties its pid may lead a new,
+        unrelated session, which must never be signalled (#163).
 
-    def _old_group_alive(self) -> bool:
-        """A process in the exited leader's group started before that exit.
-        Once the group empties, the kernel may give its pid to a new process
-        whose own group has the same pgid; everything in that group started
-        after our leader exited, so it is never signalled (#163). A group
-        whose pre-exit members are all gone is left alone, even if a process
-        they forked later is still in it."""
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                with open(f"/proc/{entry}/stat", "rb") as f:
-                    fields = f.read().rsplit(b")", 1)[1].split()
-            except OSError:            # it just exited
-                continue
-            pgid, started = int(fields[2]), int(fields[19])
-            if pgid == self.pid and started <= self._exit_ticks:
-                return True
-        return False
+        Scans twice: a member can fork and exit between one scan's listing
+        of /proc and its read of that member's stat, hiding its child."""
+        groups = set()
+        for _ in range(2):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as f:
+                        fields = f.read().rsplit(b")", 1)[1].split()
+                except OSError:            # it just exited
+                    continue
+                pgid, sid = int(fields[2]), int(fields[3])
+                started = int(fields[19])
+                if sid == self.pid and (started_by is None
+                                        or started <= started_by):
+                    groups.add(pgid)
+        return groups
 
-    async def _group_gone_within(self, grace: float) -> bool:
-        """True once the leader has exited *and* its process group is
-        empty. The leader dying is not enough: a helper it spawned (same
-        group) may have ignored the signal and still hold the hardware
-        (#89)."""
+    async def _session_gone_within(self, grace: float) -> bool:
+        """True once the leader has exited *and* its session is empty. The
+        leader dying is not enough: a helper it spawned may have ignored
+        the signal and still hold the hardware (#89, #265)."""
         deadline = time.monotonic() + grace
         if not await self._exited_within(grace):
             return False
-        while self._group_alive():
+        while self._session_groups():
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.05)

@@ -173,3 +173,35 @@ async def test_stop_outlasts_leader_until_group_is_empty(tmp_path):
     assert mp.state == pr.STOPPED
     with pytest.raises(ProcessLookupError):
         os.kill(helper_pid, 0)              # SIGTERM reached the survivor
+
+
+async def test_stop_waits_for_and_kills_a_child_in_its_own_group(tmp_path):
+    # Like xinit: the child moves into its own group (setpgid) and the
+    # leader, on SIGINT, sends it SIGHUP and exits. The child is slow to
+    # honour SIGHUP, so stop must keep waiting on the session, not the
+    # leader's emptied group, and finish it off (#265).
+    child = ("import os, signal, time\n"
+             "os.setpgid(0, 0)\n"
+             "signal.signal(signal.SIGHUP, lambda *a: time.sleep(30))\n"
+             "print(os.getpid(), flush=True)\n"
+             "time.sleep(30)\n")
+    code = ("import os, signal, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {child!r}],\n"
+            "                     stdout=subprocess.PIPE)\n"
+            "try:\n"
+            "    print(p.stdout.readline().decode(), end='', flush=True)\n"
+            "    time.sleep(30)\n"
+            "except KeyboardInterrupt:\n"
+            "    os.killpg(p.pid, signal.SIGHUP)\n")
+    mp, _, log = make_mp(tmp_path, code)
+    await mp.start()
+    await wait_for(lambda: log.read_new() is not None and log.tail())
+    child_pid = int(log.tail()[0])
+    assert os.getpgid(child_pid) == child_pid != mp.pid
+    t0 = asyncio.get_running_loop().time()
+    await mp.stop()
+    assert mp.state == pr.STOPPED
+    # Not signalled by sheppy until the leader had stop_grace to stop it.
+    assert asyncio.get_running_loop().time() - t0 >= 0.3
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)              # killed and reaped

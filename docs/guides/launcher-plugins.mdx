@@ -105,7 +105,7 @@ LaunchDescriptor.inherit(start)
 `start` is an argv sequence of strings; sheppyd refuses a descriptor whose
 argv fields hold anything else. The daemon spawns it directly as a
 `ManagedProcess`: a child in its own new process session, whose lifetime and
-supervision the daemon fully owns via the process group (SIGINT → SIGTERM →
+supervision the daemon fully owns (SIGINT → SIGTERM →
 SIGKILL escalation, `/proc`-based CPU/RSS sampling, crash detection from the
 exit code). Use `inherit` whenever "run this argv as a normal child process"
 is the whole story — this is what `process`, `executable`, and
