@@ -2,10 +2,12 @@
 stdlib only. A bad request can never take the daemon down."""
 import asyncio
 import os
+import socket
+import struct
 
 import sheppy
 from sheppy.daemon import usage as usage_mod
-from sheppy.daemon.config import Config, socket_path
+from sheppy.daemon.config import Config, daemon_log, socket_path
 from sheppy.daemon.protocol import ARGV_FIELDS, Decoder, encode
 from sheppy.daemon.table import ProcessTable
 
@@ -31,6 +33,21 @@ def _validate_descriptor(node, d) -> "str | None":
         if bool(d.get("watch")) == bool(d.get("poll")):
             return "detached descriptor needs exactly one of 'watch'/'poll'"
     return None
+
+
+def _peer(writer) -> str:
+    """The connecting client's pid and command line, so sheppyd.log can say
+    who asked for a launch, stop or restart."""
+    try:
+        sock = writer.get_extra_info("socket")
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                struct.calcsize("3i"))
+        pid = struct.unpack("3i", creds)[0]
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+    except (OSError, AttributeError):
+        return "an unknown client"
+    return f"pid {pid}: {cmd.strip()}"
 
 
 class Server:
@@ -82,6 +99,7 @@ class Server:
     # ---- connections -------------------------------------------------------
     async def _client(self, reader, writer) -> None:
         self._connections.add(writer)
+        peer = _peer(writer)
         writer.write(encode(
             {"event": "hello", "sheppyd": sheppy.__version__,
              "protocol": 2}))
@@ -97,7 +115,8 @@ class Server:
                 if not data:
                     break
                 for msg in decoder.feed(data):
-                    task = asyncio.ensure_future(self._handle(msg, writer))
+                    task = asyncio.ensure_future(
+                        self._handle(msg, writer, peer))
                     handlers.add(task)
                     task.add_done_callback(handlers.discard)
         except (ConnectionResetError, BrokenPipeError):
@@ -109,7 +128,7 @@ class Server:
             self._maybe_stop_usage()
             writer.close()
 
-    async def _handle(self, msg, writer) -> None:
+    async def _handle(self, msg, writer, peer) -> None:
         if not isinstance(msg, dict) or "malformed" in msg:
             await self._reply(writer, {"id": None, "ok": False,
                                        "error": "malformed JSON line"})
@@ -118,7 +137,7 @@ class Server:
         self._inflight += 1
         try:
             try:
-                reply = await self._dispatch(msg, writer)
+                reply = await self._dispatch(msg, writer, peer)
             except KeyError as e:
                 reply = {"ok": False, "error": f"unknown node {e.args[0]!r}"}
             except Exception as e:        # never die on a request
@@ -141,19 +160,27 @@ class Server:
         except (ConnectionResetError, BrokenPipeError):
             pass
 
-    async def _dispatch(self, msg: dict, writer) -> dict:
+    def _log_request(self, op: str, node, peer: str) -> None:
+        # A node that changes state with no one remembering why can be
+        # traced to the client that asked.
+        daemon_log(self._cfg, f"{op} {node!r} from {peer}")
+
+    async def _dispatch(self, msg: dict, writer, peer: str) -> dict:
         op = msg.get("op")
         if op == "launch":
             spec = msg.get("spec") or {}
             err = _validate_descriptor(spec.get("node"), spec.get("descriptor"))
             if err:
                 return {"ok": False, "error": err}
+            self._log_request(op, spec["node"], peer)
             await self.table.launch(spec)
             return {"ok": True}
         if op == "stop":
+            self._log_request(op, msg.get("node"), peer)
             await self.table.stop(msg["node"])
             return {"ok": True}
         if op == "restart":
+            self._log_request(op, msg.get("node"), peer)
             await self.table.restart(msg["node"])
             return {"ok": True}
         if op == "status":
