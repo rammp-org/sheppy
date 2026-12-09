@@ -298,3 +298,20 @@ async def test_replies_to_one_connection_never_drain_concurrently(tmp_path):
                            for i in range(5)))
     assert writer.overlap == 1
     assert len(writer.data.splitlines()) == 5
+
+
+async def test_node_requests_are_logged_with_their_client(tmp_path, monkeypatch):
+    # A node that comes back with no one remembering why must be traceable
+    # to the client that asked: the request, its node, the sender's pid.
+    server = await make_server(tmp_path, monkeypatch)
+    wire = await Wire.connect(str(tmp_path))
+    await wire.request("launch", spec=spec("camera"))
+    await wire.request("restart", node="camera")
+    await wire.request("stop", node="camera")
+    await wire.request("status")
+    await server.close()
+    log = (tmp_path / "logs" / "sheppyd.log").read_text().splitlines()
+    peer = f"from pid {os.getpid()}: "
+    assert [line.split(" ", 2)[2].split(peer)[0] for line in log] == [
+        "launch 'camera' ", "restart 'camera' ", "stop 'camera' "]
+    assert all(peer in line for line in log)
