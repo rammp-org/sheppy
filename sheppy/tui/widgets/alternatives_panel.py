@@ -1,6 +1,6 @@
 import asyncio
 
-from textual.containers import Vertical
+from textual.content import Content
 from textual.message import Message
 from textual.widgets import Label, ListItem, ListView
 
@@ -14,12 +14,34 @@ class AlternativeRow(ListItem):
     """A row that remembers the node and alternative it renders. Handlers act
     on what the row shows, not on its position: the pane repopulates
     asynchronously, so its rows can be out of step with the app's node
-    cursor."""
+    cursor. Drawn by render(), not Labels: every layout pass walks every
+    widget (#286)."""
 
-    def __init__(self, node: Node, alt: Alternative, *children, **kwargs):
-        super().__init__(*children, **kwargs)
-        self.node = node
-        self.alt = alt
+    def __init__(self, node: Node, alt: Alternative, is_sel: bool, **kwargs):
+        super().__init__(**kwargs)
+        self.node, self.alt, self._is_sel = node, alt, is_sel
+
+    def set(self, node: Node, alt: Alternative, is_sel: bool) -> None:
+        """Show another alternative in place: remounting rows on every
+        cursor move cost most of a keypress (#271)."""
+        changed = alt is not self.alt or is_sel != self._is_sel
+        self.node, self.alt, self._is_sel = node, alt, is_sel
+        if changed:
+            self.refresh()
+
+    def render(self) -> Content:
+        main, sub = _labels(self.alt, self._is_sel)
+        return Content("\n").join([Content.from_markup(main).stylize("bold"),
+                                   Content.from_markup(sub)])
+
+
+def _labels(alt, is_sel) -> tuple:
+    radio = "◉" if is_sel else "○"
+    ckey = "green" if is_sel else "muted"
+    pkg = alt.package or alt.command or "—"
+    counts = f"↑{len(alt.publishes)} ↓{len(alt.subscribes)}"
+    return (f"{c(ckey, radio)} {escape(alt.id)}",
+            c("muted", f"{alt.kind} · {pkg}   {counts}"))
 
 
 class AlternativesPanel(ListView):
@@ -33,14 +55,10 @@ class AlternativesPanel(ListView):
         height: auto; padding: 1 1; background: $background;
         border-left: thick $background;
     }
-    /* Pin the item body to its content height so the highlighted row's
-       accent bar spans only the row, not the whole pane. */
-    AlternativesPanel > ListItem > Vertical { height: auto; }
+    AlternativesPanel > AlternativeRow { text-wrap: nowrap; text-overflow: clip; }
     AlternativesPanel > ListItem.-highlight {
         background: $sel-bg; border-left: thick $accent;
     }
-    AlternativesPanel .alt-main { text-style: bold; }
-    AlternativesPanel .alt-sub { color: $text-muted; }
     """
 
     # Carry what the row rendered, not its index: the app's node cursor may
@@ -71,18 +89,26 @@ class AlternativesPanel(ListView):
 
     async def show(self, node: Node, selected_id: "str | None") -> None:
         async with self._rebuild:
-            await self.clear()
-            for j, alt in enumerate(node.alternatives):
-                await self.append(AlternativeRow(
-                    node, alt, self._widget(alt, alt.id == selected_id),
-                    id=f"alt-{j}"))
-            # append() leaves the index at None (#112), so no row would be
-            # highlighted and the detail tabs would stay blank until Enter.
-            # Land on the selected alternative, else the first.
-            if node.alternatives:
+            alts = node.alternatives
+            rows = [r for r in self.children if isinstance(r, AlternativeRow)]
+            stale = [r for r in self.children if not isinstance(r, AlternativeRow)]
+            stale += rows[len(alts):]
+            for row, alt in zip(rows, alts):
+                row.set(node, alt, alt.id == selected_id)
+            if stale:
+                await self.remove_children(stale)
+            if len(alts) > len(rows):
+                await self.extend(
+                    AlternativeRow(node, alt, alt.id == selected_id,
+                                   id=f"alt-{j}")
+                    for j, alt in enumerate(alts[len(rows):], len(rows)))
+            # Land on the selected alternative, else the first (#112).
+            # Through None, so a row reused at the same index still posts
+            # its highlight.
+            self.index = None
+            if alts:
                 self.index = next(
-                    (j for j, a in enumerate(node.alternatives)
-                     if a.id == selected_id), 0)
+                    (j for j, a in enumerate(alts) if a.id == selected_id), 0)
 
     async def show_note(self, text: str) -> None:
         async with self._rebuild:
@@ -90,20 +116,10 @@ class AlternativesPanel(ListView):
             await self.append(ListItem(
                 Label(text, classes="alt-note", markup=False), disabled=True))
 
-    def _widget(self, alt, is_sel):
-        radio = "◉" if is_sel else "○"
-        ckey = "green" if is_sel else "muted"
-        pkg = alt.package or alt.command or "—"
-        counts = f"↑{len(alt.publishes)} ↓{len(alt.subscribes)}"
-        return Vertical(
-            Label(f"{c(ckey, radio)} {escape(alt.id)}", classes="alt-main"),
-            Label(c("muted", f"{alt.kind} · {pkg}   {counts}"), classes="alt-sub"),
-        )
-
     def on_list_view_highlighted(self, event) -> None:
         event.stop()
-        row = self.highlighted_row()
-        if row is not None:
+        row = event.item            # None for show()'s pass through None
+        if isinstance(row, AlternativeRow):
             self.post_message(self.AlternativeHighlighted(row.node, row.alt))
 
     def on_list_view_selected(self, event) -> None:

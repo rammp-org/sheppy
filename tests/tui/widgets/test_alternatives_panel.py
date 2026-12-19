@@ -23,7 +23,7 @@ async def test_show_renders_radio_kind_package_and_counts():
     async with app.run_test():
         panel = app.query_one(AlternativesPanel)
         await panel.show(_node(), "realsense")
-        text = " ".join(str(l.content) for l in app.query("#alt-0 Label"))
+        text = app.query_one("#alt-0").render().plain
         assert "realsense" in text
         assert "launch_file" in text and "realsense2_camera" in text
         assert "↑2" in text and "↓1" in text  # declared topic counts
@@ -35,3 +35,17 @@ async def test_show_is_defensive_on_empty_alternatives():
         panel = app.query_one(AlternativesPanel)
         await panel.show(Node(name="x", alternatives=[]), None)  # must not raise
         assert len(app.query("#alt-0")) == 0
+
+
+async def test_a_long_command_is_cut_not_wrapped():
+    app = _Harness()
+    async with app.run_test() as pilot:
+        panel = app.query_one(AlternativesPanel)
+        await panel.show(Node(name="ui", alternatives=[
+            Alternative(id="bare", kind="process", command="x " * 200)]),
+            "bare")
+        panel.focus()
+        await pilot.pause()
+        row = app.query_one("#alt-0")
+        assert row.highlighted
+        assert row.content_size.height == 2

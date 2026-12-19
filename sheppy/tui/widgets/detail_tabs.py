@@ -1,8 +1,8 @@
 import time
-from functools import partial
 
 import yaml
 
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.markup import escape
@@ -38,6 +38,7 @@ class DetailTabs(Vertical):
     TOPICS 'live' column remains a placeholder for phase 4."""
 
     _log = (None, [], 0)    # (node, lines, width) the output area holds
+    _alt = None             # the alternative shown
 
     DEFAULT_CSS = """
     DetailTabs { width: 1fr; height: 1fr; background: $background; }
@@ -90,6 +91,7 @@ class DetailTabs(Vertical):
             return
         self.query_one(ParamFields).show(node.name, params or {},
                                          alt.params if alt else {})
+        self._alt = alt
         if alt is None:
             detail.update("")
             topics.update("")
@@ -97,7 +99,17 @@ class DetailTabs(Vertical):
             return
         detail.update(self._detail_markup(node, alt, summary_rows, params))
         topics.update(self._topics(alt))
-        yaml_s.update(self._yaml(alt))
+        self._draw_yaml()
+
+    def _draw_yaml(self) -> None:
+        # Only while its tab shows: dumping an engine's YAML on every cursor
+        # move cost more than the rest of the pane (#271).
+        if (self._alt is not None and self.query_one(
+                "#detailtabs", TabbedContent).active == "tab-yaml"):
+            self.query_one("#detail-yaml", Static).update(self._yaml(self._alt))
+
+    def on_tabbed_content_tab_activated(self, event) -> None:
+        self._draw_yaml()
 
     def focus_params(self) -> None:
         self.activate("tab-detail")
@@ -242,7 +254,8 @@ def _param_rows(row, params: dict) -> list:
 
 
 class ParamInput(Input):
-    """Input whose Ctrl+V never wipes the field.
+    """Input whose Ctrl+V never wipes the field, and whose Enter applies at
+    once.
 
     Most terminals pass Ctrl+V to the app as a key instead of pasting, and
     Input then pastes Textual's own clipboard, which is empty unless text was
@@ -250,6 +263,11 @@ class ParamInput(Input):
     The terminal's paste (Ctrl+Shift+V, Cmd+V) arrives as a paste event and
     goes through Input's paste handling unchanged.
     """
+
+    def action_submit(self) -> None:
+        # Not by a Submitted message: a Tab queued behind the Enter moves
+        # the row to the next param before the message is handled (#271).
+        self.parent.submit(self.value)
 
     def action_paste(self) -> None:
         if self.app.clipboard:
@@ -261,8 +279,9 @@ class ParamInput(Input):
 
 
 class ParamRow(Horizontal):
-    """A param of the selected alternative as a field (#194): Enter
-    applies it, Esc or leaving the field puts back its value."""
+    """A param as a field (#194): Enter applies it, Esc or leaving the field
+    puts back its value. ParamFields moves this one row from param to
+    param."""
 
     DEFAULT_CSS = """
     ParamRow { height: 1; overflow-x: auto; scrollbar-size-horizontal: 0; }
@@ -278,18 +297,19 @@ class ParamRow(Horizontal):
         text-style: underline; }
     ParamRow.-edited Input, ParamRow.-edited .param-key { color: $warning; }
     """
-    BINDINGS = [("escape", "leave", "Back")]
+    BINDINGS = [("escape", "leave", "Back"),
+                Binding("tab", "step(1)", "Next param", show=False),
+                Binding("shift+tab", "step(-1)", "Previous param", show=False)]
 
     class Edited(Message):
         def __init__(self, node: str, param: str, value) -> None:
             super().__init__()
             self.node, self.param, self.value = node, param, value
 
-    def __init__(self, node: str, param: str, key: str,
-                 value, manifest) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.node, self.param, self._key = node, param, key
-        self.value, self.manifest = value, manifest
+        self.node = self.param = None
+        self._key, self.value, self.manifest = "", None, None
 
     def compose(self):
         yield Static(self._key, markup=False, classes="param-key")
@@ -299,10 +319,17 @@ class ParamRow(Horizontal):
     def on_mount(self) -> None:
         self._paint()
 
+    def show(self, node: str, param: str, key: str, value, manifest) -> None:
+        self.node, self.param, self._key = node, param, key
+        self.query_one(".param-key", Static).update(key)
+        self.set(value, manifest)
+
     def set(self, value, manifest) -> None:
         self.value, self.manifest = value, manifest
         if self.is_mounted:
-            self.query_one(Input).value = param_text(value)
+            field = self.query_one(Input)
+            field.value = param_text(value)
+            field.cursor_position = len(field.value)
             self._paint()
 
     def _paint(self, error: str = "") -> None:
@@ -312,13 +339,12 @@ class ParamRow(Horizontal):
             c("red", error) if error else
             c("muted", f"← {fmt(self.manifest)}") if edited else "")
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        event.stop()
-        if event.value == param_text(self.value):
+    def submit(self, text: str) -> None:
+        if text == param_text(self.value):
             self._paint()   # clears a parse error from an earlier Enter
             return      # untouched: re-parsing could change its type (#70)
         try:
-            value = json_safe(yaml.safe_load(event.value))
+            value = json_safe(yaml.safe_load(text))
         except yaml.YAMLError:
             self._paint("not valid YAML, Esc puts it back")
             return
@@ -331,53 +357,95 @@ class ParamRow(Horizontal):
     def action_leave(self) -> None:
         self.screen.query_one("AlternativesPanel").focus()
 
+    def action_step(self, delta: int) -> None:
+        if not self.parent.step(delta):     # past the first or last param
+            if delta > 0:
+                self.screen.focus_next()
+            else:
+                self.screen.focus_previous()
+
+
+def _param_line(key: str, value, manifest) -> str:
+    """A param not being edited, drawn as its ParamRow would be."""
+    def field(color):
+        return f"[underline]{c(color, param_text(value))}[/underline]"
+    if same(value, manifest):
+        return c("muted", key) + field("fg")
+    return (c("yellow", key) + field("yellow")
+            + "  " + c("muted", f"← {fmt(manifest)}"))
+
 
 class ParamFields(Vertical):
-    """The selected alternative's params as ParamRows."""
+    """The selected alternative's params: text, but for the one the single
+    ParamRow holds (the first, until the field moves). A row per param cost
+    ~5 ms each to mount, and the demo's engines declare up to 272 (#271)."""
 
-    DEFAULT_CSS = "ParamFields { height: auto; }"
-    REST = 0.1      # seconds the cursor rests before new rows are mounted
+    DEFAULT_CSS = """
+    ParamFields { height: auto; }
+    ParamFields > Static { text-wrap: nowrap; text-overflow: ellipsis; }
+    """
 
     def __init__(self) -> None:
         super().__init__()
-        self._rows: list = []           # mounted
-        self._pending = None            # waiting on REST to be mounted
-
-    def show(self, node: str, params: dict, manifest: dict) -> None:
-        rows = self._rows if self._pending is None else self._pending
-        if [(r.node, r.param) for r in rows] == [(node, k) for k in params]:
-            for r in rows:              # in place, so a focused field stays
-                r.set(params[r.param], manifest[r.param])
-            return
-        # A row is four widgets, ~5 ms a param to mount: mount them once the
-        # cursor rests, not for every node it passes (#261).
-        self._pending = [ParamRow(node, k, key, v, manifest[k]) for (k, v), key
-                         in zip(params.items(), _param_keys(params))]
-        self.display = False
-        self.set_timer(self.REST, partial(self._mount_rows, self._pending))
-
-    async def _mount_rows(self, rows: list) -> None:
-        # A fired timer's callback is already queued, and stop() can't take
-        # it back: rows the cursor has left must not mount.
-        if rows is not self._pending:
-            return
-        self._rows, self._pending = rows, None
-        await self.recompose()          # shown only once the old rows are gone
-        if self._pending is None:
-            self.display = True
+        self._node: "str | None" = None
+        self._params: dict = {}
+        self._manifest: dict = {}
+        self._at = 0                # the param the ParamRow holds
 
     def compose(self):
-        if self._rows:
-            yield Static(c("muted", "params"))
-        yield from self._rows
+        yield Static("", id="params-above")
+        yield ParamRow()
+        yield Static("", id="params-below")
+
+    def show(self, node: str, params: dict, manifest: dict) -> None:
+        if node != self._node or list(params) != list(self._params):
+            self._at = 0
+        self._node, self._params, self._manifest = node, params, manifest
+        self._draw()
+
+    def _draw(self) -> None:
+        self.display = bool(self._params)
+        if not self._params:
+            return
+        keys = _param_keys(self._params)
+        lines = [_param_line(key, v, self._manifest[k]) for (k, v), key
+                 in zip(self._params.items(), keys)]
+        i = self._at
+        self.query_one("#params-above", Static).update(
+            "\n".join([c("muted", "params")] + lines[:i]))
+        below = self.query_one("#params-below", Static)
+        below.update("\n".join(lines[i + 1:]))
+        below.display = i + 1 < len(lines)
+        param = list(self._params)[i]
+        self.query_one(ParamRow).show(self._node, param, keys[i],
+                                      self._params[param], self._manifest[param])
+
+    def edit(self, index: int) -> None:
+        """Move the field to param `index` and focus it."""
+        self._at = index
+        self._draw()
+        field = self.query_one(ParamRow).query_one(Input)
+        field.focus()
+        # focus() scrolled to where the row was; follow it once laid out
+        self.call_after_refresh(field.scroll_visible, animate=False)
+
+    def step(self, delta: int) -> bool:
+        """Edit the next (or previous) param; False past either end."""
+        i = self._at + delta
+        if not 0 <= i < len(self._params):
+            return False
+        self.edit(i)
+        return True
 
     def focus_first(self) -> None:
-        # editing before the cursor rested mounts the rows at once
-        self.call_next(self._focus_first,
-                       self._rows if self._pending is None else self._pending)
+        if self._params:
+            self.edit(0)
 
-    async def _focus_first(self, rows: list) -> None:
-        await self._mount_rows(rows)
-        if (rows and rows is self._rows and self._pending is None
-                and rows[0].is_mounted):   # not if the pane went meanwhile
-            rows[0].query_one(Input).focus()
+    def on_click(self, event) -> None:
+        # A click on a value starts editing it, as on a field.
+        for widget, first in ((self.query_one("#params-above"), -1),
+                              (self.query_one("#params-below"), self._at + 1)):
+            offset = event.get_content_offset(widget)
+            if offset is not None and 0 <= first + offset.y < len(self._params):
+                self.edit(first + offset.y)
+                return
