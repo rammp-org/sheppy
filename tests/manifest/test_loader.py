@@ -205,6 +205,18 @@ def test_load_valid_file(tmp_path):
     assert result.manifest.node("camera") is not None
 
 
+def test_load_without_libyaml(tmp_path, monkeypatch):
+    # PyYAML built without libyaml has no CSafeLoader (#273)
+    import yaml
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    p = tmp_path / "system.yaml"
+    p.write_text("nodes:\n  - name: camera\n    alternatives:\n"
+                 "      - {id: mock, kind: process, command: 'true'}\n")
+    assert load_manifest(str(p)).ok
+    p.write_text("nodes: [unclosed\n")
+    assert "invalid YAML" in load_manifest(str(p)).errors[0].message
+
+
 def test_non_dict_node_entry_does_not_crash():
     result = parse_manifest({"nodes": [None, "oops"]})
     assert result.manifest is not None
