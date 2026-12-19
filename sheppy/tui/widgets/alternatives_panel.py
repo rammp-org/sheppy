@@ -1,6 +1,6 @@
 import asyncio
 
-from textual.containers import Vertical
+from textual.content import Content
 from textual.message import Message
 from textual.widgets import Label, ListItem, ListView
 
@@ -14,21 +14,24 @@ class AlternativeRow(ListItem):
     """A row that remembers the node and alternative it renders. Handlers act
     on what the row shows, not on its position: the pane repopulates
     asynchronously, so its rows can be out of step with the app's node
-    cursor."""
+    cursor. Drawn by render(), not Labels: every layout pass walks every
+    widget (#286)."""
 
     def __init__(self, node: Node, alt: Alternative, is_sel: bool, **kwargs):
-        main, sub = _labels(alt, is_sel)
-        super().__init__(Vertical(Label(main, classes="alt-main"),
-                                  Label(sub, classes="alt-sub")), **kwargs)
-        self.node = node
-        self.alt = alt
+        super().__init__(**kwargs)
+        self.node, self.alt, self._is_sel = node, alt, is_sel
 
     def set(self, node: Node, alt: Alternative, is_sel: bool) -> None:
         """Show another alternative in place: remounting rows on every
         cursor move cost most of a keypress (#271)."""
-        self.node, self.alt = node, alt
-        for label, text in zip(self.query(Label), _labels(alt, is_sel)):
-            label.update(text)
+        changed = alt is not self.alt or is_sel != self._is_sel
+        self.node, self.alt, self._is_sel = node, alt, is_sel
+        if changed:
+            self.refresh()
+
+    def render(self) -> Content:
+        main, sub = _labels(self.alt, self._is_sel)
+        return Content.from_markup(f"[b]{main}[/b]\n{sub}")
 
 
 def _labels(alt, is_sel) -> tuple:
@@ -51,14 +54,10 @@ class AlternativesPanel(ListView):
         height: auto; padding: 1 1; background: $background;
         border-left: thick $background;
     }
-    /* Pin the item body to its content height so the highlighted row's
-       accent bar spans only the row, not the whole pane. */
-    AlternativesPanel > ListItem > Vertical { height: auto; }
+    AlternativesPanel > AlternativeRow { text-wrap: nowrap; text-overflow: clip; }
     AlternativesPanel > ListItem.-highlight {
         background: $sel-bg; border-left: thick $accent;
     }
-    AlternativesPanel .alt-main { text-style: bold; }
-    AlternativesPanel .alt-sub { color: $text-muted; }
     """
 
     # Carry what the row rendered, not its index: the app's node cursor may
