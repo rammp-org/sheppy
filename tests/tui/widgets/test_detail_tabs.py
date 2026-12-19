@@ -28,13 +28,16 @@ def test_format_detail_covers_kinds():
 
 async def test_show_populates_detail_topics_yaml():
     app = _Harness()
-    async with app.run_test():
+    async with app.run_test() as pilot:
         dt = app.query_one(DetailTabs)
         node = _node()
         dt.show(node, node.alternatives[0])
         assert "realsense" in str(app.query_one("#detail").content)
         topics = str(app.query_one("#detail-topics").content)
         assert "/camera/img" in topics and "phase 4" in topics
+        assert str(app.query_one("#detail-yaml").content) == ""  # not shown
+        dt.activate("tab-yaml")
+        await pilot.pause()
         assert "realsense2_camera" in str(app.query_one("#detail-yaml").content)
 
 
@@ -54,92 +57,89 @@ async def test_selected_params_are_fields_yellow_when_edited():
                           params={"rate": 10, "frame": "base"})
         dt.show(Node(name="camera", alternatives=[alt]), alt,
                 params={"rate": 30, "frame": "base"})
-        await pilot.pause(0.2)     # rows wait for the cursor to rest
         await pilot.pause()
-        rate, frame = app.query(ParamRow)
-        assert rate.query_one(Input).value == "30"
-        assert frame.query_one(Input).value == '"base"'
-        assert plain(rate.query_one(".param-note")) == "← 10"
-        assert plain(frame.query_one(".param-note")) == ""
+        fields = app.query_one(ParamFields)
         # one column of values, under a params label, with no inline hint
-        assert [plain(r.query_one(".param-key")) for r in (rate, frame)] \
-            == ["  rate   ", "  frame  "]
-        texts = [plain(s) for s in app.query_one(ParamFields).query(Static)]
-        assert texts[0] == "params"
-        assert not any("Enter applies" in t for t in texts)
+        assert plain(fields.query_one("#params-above")) == (
+            'params\n  rate   30  ← 10\n  frame  "base"')
         theme = app.theme_variables
-        assert rate.query_one(Input).styles.color == Color.parse(
-            theme["warning"])                       # the palette's yellow
-        assert frame.query_one(Input).styles.color == Color.parse(
-            theme["foreground"])
-        assert rate.query_one(".param-key").styles.color == Color.parse(
-            theme["warning"])
-        assert frame.query_one(".param-key").styles.color == Color.parse(
-            theme["muted"])                         # as the grid's labels
-        assert frame.query_one(Input).styles.text_style.underline
-        rate.query_one(Input).focus()
-        await pilot.pause()
-        assert rate.styles.background == Color.parse(theme["sel-bg"])
-        assert rate.query_one(Input).styles.color == Color.parse(
-            theme["warning"])                       # still yellow, focused
+        for i, param in enumerate(("rate", "frame")):
+            fields.edit(i)
+            await pilot.pause()
+            row = app.query_one(ParamRow)
+            assert row.param == param and app.focused is row.query_one(Input)
+            field, key = row.query_one(Input), row.query_one(".param-key")
+            if param == "rate":
+                assert field.value == "30"
+                assert plain(row.query_one(".param-note")) == "← 10"
+                assert field.styles.color == Color.parse(theme["warning"])
+                assert key.styles.color == Color.parse(theme["warning"])
+            else:
+                assert field.value == '"base"'
+                assert plain(row.query_one(".param-note")) == ""
+                assert field.styles.color == Color.parse(theme["foreground"])
+                assert key.styles.color == Color.parse(theme["muted"])
+                assert field.styles.text_style.underline
+        assert plain(fields.query_one("#params-above")) == (
+            "params\n  rate   30  ← 10")      # the rows around the field
+        assert not fields.query_one("#params-below").display
 
 
-async def test_param_fields_wait_for_the_cursor_to_rest(monkeypatch):
-    # A row is four widgets; building them for every node the cursor
-    # passed made moving through the list slow (#261).
-    monkeypatch.setattr(ParamFields, "REST", 60)
+async def test_a_node_with_hundreds_of_params_mounts_one_field():
+    # A field per param cost ~5 ms each to mount, seconds for an engine
+    # with hundreds (#271): the rest are text.
     app = _Harness()
     async with app.run_test() as pilot:
+        params = {f"p{i}": i for i in range(300)}
+        alt = Alternative(id="sim", kind="process", command="true",
+                          params=params)
+        app.query_one(DetailTabs).show(Node(name="n", alternatives=[alt]),
+                                       alt, params=params)
+        await pilot.pause()
+        assert len(app.query(ParamRow)) == 1
+        assert plain(app.query_one("#params-above")).count("\n") == 300
+
+
+async def test_tab_and_a_click_move_the_field():
+    app = _Harness()
+    async with app.run_test() as pilot:
+        params = {"a": 1, "b": 2, "c": 3}
+        alt = Alternative(id="sim", kind="process", command="true",
+                          params=params)
+        app.query_one(DetailTabs).show(Node(name="n", alternatives=[alt]),
+                                       alt, params=params)
+        await pilot.pause()
         fields = app.query_one(ParamFields)
-        for node in ("a", "b"):
-            fields.show(node, {"rate": 1}, {"rate": 1})
-            await pilot.pause()
-        assert not app.query(ParamRow) and not fields.display
-        fields.focus_first()                    # p edits at once
+        fields.focus_first()
         await pilot.pause()
         row = app.query_one(ParamRow)
-        assert row.node == "b" and app.focused is row.query_one(Input)
-
-
-async def test_a_left_nodes_fired_build_mounts_nothing(monkeypatch):
-    monkeypatch.setattr(ParamFields, "REST", 60)
-    app = _Harness()
-    async with app.run_test() as pilot:
-        fields = app.query_one(ParamFields)
-        fields.show("a", {"rate": 1}, {"rate": 1})
-        left = fields._pending
-        fields.show("b", {"rate": 1}, {"rate": 1})
-        await fields._mount_rows(left)  # a's timer fired before b came
+        await pilot.press("home", "9", "tab")  # the typed 9 is dropped
+        assert row.param == "b" and app.focused is row.query_one(Input)
+        assert row.query_one(Input).cursor_position == 1   # at the end
+        await pilot.press("shift+tab")
+        assert row.param == "a" and row.query_one(Input).value == "1"
+        assert plain(fields.query_one("#params-below")) == "  b  2\n  c  3"
+        await pilot.click("#params-below", offset=(4, 1))      # c's value
         await pilot.pause()
-        assert not app.query(ParamRow) and not fields.display
+        assert row.param == "c" and app.focused is row.query_one(Input)
+        await pilot.click("#params-above", offset=(4, 1))      # a's value
+        await pilot.pause()
+        assert row.param == "a"
 
 
-async def test_moving_on_before_the_edit_focus_lands(monkeypatch):
-    monkeypatch.setattr(ParamFields, "REST", 60)
+async def test_another_nodes_params_put_the_field_away():
     app = _Harness()
     async with app.run_test() as pilot:
-        fields = app.query_one(ParamFields)
-        fields.show("a", {"rate": 1}, {"rate": 1})
-        fields.focus_first()
-        fields.show("b", {"rate": 1}, {"rate": 1})   # before the focus runs
-        await pilot.pause()                          # used to raise NoMatches
-        assert not isinstance(app.focused, Input)
-
-
-async def test_pane_removed_while_the_edit_focus_waits(monkeypatch):
-    monkeypatch.setattr(ParamFields, "REST", 60)
-    app = _Harness()
-    async with app.run_test() as pilot:
-        fields = app.query_one(ParamFields)
-        fields.show("a", {"rate": 1}, {"rate": 1})
-        recompose = fields.recompose
-
-        async def removed_meanwhile():
-            fields.parent.remove_children([fields])  # e.g. the app exits
-            await recompose()           # mounts nothing: the pane is going
-        fields.recompose = removed_meanwhile
-        fields.focus_first()
-        await pilot.pause()             # used to raise NoMatches
+        alt = Alternative(id="sim", kind="process", command="true",
+                          params={"rate": 1})
+        dt = app.query_one(DetailTabs)
+        dt.show(Node(name="a", alternatives=[alt]), alt, params=alt.params)
+        app.query_one(ParamFields).focus_first()
+        await pilot.pause()
+        dt.show(Node(name="b", alternatives=[alt]), alt, params=alt.params)
+        await pilot.pause()
+        assert not app.query_one(ParamRow).display
+        assert plain(app.query_one("#params-above")) == "params\n  rate  1"
 
 
 def test_a_long_key_pushes_only_its_own_value():
@@ -162,19 +162,18 @@ async def test_footer_shows_param_keys_while_a_field_has_focus():
                           params={"rate": 10, "frame": "base"})
         app.query_one(DetailTabs).show(Node(name="n", alternatives=[alt]),
                                        alt, params=alt.params)
-        await pilot.pause(0.2)     # rows wait for the cursor to rest
         await pilot.pause()
         footer = app.query_one(StatusFooter)
         def hints():
             return " ".join(" ".join(plain(s).split()) for s in
                             footer.query(".keys, .param-keys") if s.display)
         assert "save" in hints() and "next param" not in hints()
-        rate, frame = app.query(ParamRow)
-        rate.query_one(Input).focus()
+        app.query_one(ParamFields).focus_first()
         await pilot.pause()
         assert hints() == "enter apply esc revert tab next param"
         await pilot.press("tab")                    # the next param
-        assert app.focused is frame.query_one(Input)
+        row = app.query_one(ParamRow)
+        assert row.param == "frame" and app.focused is row.query_one(Input)
         assert "next param" in hints()
         app.set_focus(None)
         await pilot.pause()

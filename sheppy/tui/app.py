@@ -604,7 +604,8 @@ class SheppyApp(App):
         sel = self.state.selected(node.name) if self.state else None
         self._update_alts_head(node)
         await self.query_one(AlternativesPanel).show(node, sel)
-        self._show_detail(node)
+        if not node.alternatives:   # else the pane's highlight shows it
+            self._show_detail(node)
 
     async def on_node_list_orphan_highlighted(
             self, event: NodeList.OrphanHighlighted) -> None:

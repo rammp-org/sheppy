@@ -4,7 +4,7 @@ from sheppy.manifest import Manifest, Node, Alternative, LoadResult
 from sheppy.profiles import Profile, ProfileStore
 from sheppy.tui.app import SheppyApp
 from sheppy.tui.profile_modals import ConfirmModal
-from sheppy.tui.widgets.detail_tabs import ParamRow
+from sheppy.tui.widgets.detail_tabs import ParamFields, ParamRow
 from textual import events
 from textual.widgets import Input
 from tests.tui.widgets._themed import plain
@@ -145,8 +145,9 @@ async def test_load_modal_escape_does_not_steal_focus(tmp_path):
 
 
 def _field(app, param):
-    return next(r for r in app.query(ParamRow)
-                if r.param == param).query_one(Input)
+    row = app.query_one(ParamRow)         # the one field, on the edited param
+    assert row.display and row.param == param
+    return row.query_one(Input)
 
 
 async def _select_first_alt(app, pilot):
@@ -157,7 +158,7 @@ async def _select_first_alt(app, pilot):
     app.query_one("#alternatives").index = 0
     await pilot.pause()
     await pilot.press("enter")
-    await pilot.pause(0.2)     # param rows wait for the cursor to rest (#261)
+    await pilot.pause()
 
 
 async def test_p_focuses_the_first_param_field_on_detail(tmp_path):
@@ -205,7 +206,7 @@ async def test_params_of_an_alternative_not_selected_are_read_only(tmp_path):
         await _select_first_alt(app, pilot)           # camera/mock
         await pilot.press("down", "enter", "up")      # select real, see mock
         await pilot.pause()
-        assert not app.query(ParamRow)
+        assert not app.query_one(ParamFields).display
         # laid out as the fields are, in the grid's colours (#199)
         assert "machine     —\nparams\n  fps  15" in plain(
             app.query_one("#detail"))
