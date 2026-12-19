@@ -97,3 +97,35 @@ async def test_container_restarted_outside_sheppy_stays_running(tmp_path):
 def _container_id(name):
     return subprocess.run(["docker", "inspect", "-f", "{{.Id}}", name],
                           capture_output=True, text=True).stdout.strip()
+
+
+def _docker_children():
+    import os
+    kids = []
+    for t in os.listdir("/proc/self/task"):
+        kids += open(f"/proc/self/task/{t}/children").read().split()
+    return [c for c in kids if open(f"/proc/{c}/cmdline", "rb").read()
+            .startswith(b"docker\0")]
+
+
+async def test_followed_over_the_socket_not_by_cli_processes(tmp_path):
+    # Two Go CLIs per container cost ~18 MB (#285).
+    name = "sheppy-e2e-api"
+    alt = Alternative(id="alpine", kind="docker", raw={"container": {
+        "image": "alpine:3", "pull_policy": "missing",
+        "command": ["sh", "-c", "echo out; echo err >&2; sleep 3; exit 3"]}})
+    ctx = LaunchContext("e2e-api", Manifest(machines=[], nodes=[]),
+                        home=str(tmp_path))
+    spec = {"node": "sleeper", "alt_id": "alpine", "params": {},
+            "descriptor": DockerLauncher().launch(alt, {}, ctx).to_wire()}
+    table = _table(tmp_path)
+    try:
+        await table.launch(spec)
+        await _wait(table, "sleeper", pr.RUNNING)
+        assert _docker_children() == []
+        await _wait(table, "sleeper", pr.CRASHED)
+        assert table.status()["sleeper"]["exit_code"] == 3
+        assert {"out", "err"} <= set(table.logs("sleeper", 10))
+    finally:
+        subprocess.run(["docker", "rm", "-f", name],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

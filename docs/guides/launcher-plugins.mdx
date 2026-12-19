@@ -166,6 +166,13 @@ runtime-specific behavior.
 - **`logs`** (optional) — argv that *follows* logs to stdout/stderr (e.g.
   `docker logs -f --tail 300 <name>`); the daemon runs it as a companion
   process feeding the node's log file.
+
+  The docker launcher's own `watch` and `logs` are the exception. When the
+  docker CLI would use the default local socket (`/var/run/docker.sock`,
+  with no `DOCKER_HOST`, `DOCKER_CONTEXT` or other current context),
+  sheppyd reads the same exit code and output from the Docker Engine API on
+  that socket instead of running two CLI processes per container. If the
+  socket refuses the request, it runs the commands as written.
 - **`reset`** (optional) — argv run best-effort *before* `start`, to clear
   any stale state from a previous run (e.g. `docker rm -f <name>`, so a
   crashed container with the same name doesn't block the next launch).
