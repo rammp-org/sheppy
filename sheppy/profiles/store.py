@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import yaml
 
+from sheppy.manifest import json_safe
 from sheppy.profiles.models import Profile
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -25,10 +26,13 @@ class ProfileStore:
     def list_profiles(self) -> list[str]:
         if not os.path.isdir(self._dir):
             return []
-        stems = [fn[:-5] for fn in os.listdir(self._dir) if fn.endswith(".yaml")]
+        stems = [fn[:-5] for fn in os.listdir(self._dir)
+                 if fn.endswith(".yaml") and NAME_RE.match(fn[:-5])]
         return sorted(stems)
 
     def load(self, name: str) -> ProfileLoadResult:
+        if not NAME_RE.match(name):        # keep name == filename stem (#101)
+            return ProfileLoadResult(None, [f"invalid profile name: {name!r}"])
         path = self._path(name)
         if not os.path.isfile(path):
             return ProfileLoadResult(None, [f"profile not found: {name}"])
@@ -56,7 +60,7 @@ class ProfileStore:
         clean_overrides: dict = {}
         for k, v in overrides.items():
             if isinstance(v, dict):
-                clean_overrides[k] = dict(v)
+                clean_overrides[k] = json_safe(v)
             else:
                 errors.append(
                     f"profile '{name}': override '{k}' is not a mapping; ignored"
@@ -80,10 +84,22 @@ class ProfileStore:
             data["selections"] = dict(profile.selections)
         if profile.overrides:
             data["overrides"] = {k: dict(v) for k, v in profile.overrides.items()}
-        with open(self._path(profile.name), "w") as f:
-            yaml.safe_dump(data, f, sort_keys=True, default_flow_style=False)
+        path = self._path(profile.name)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                yaml.safe_dump(data, f, sort_keys=True, default_flow_style=False)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, path)                  # atomic on POSIX (#105)
 
     def delete(self, name: str) -> None:
+        if not NAME_RE.match(name):
+            return
         try:
             os.remove(self._path(name))
         except OSError:

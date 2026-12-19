@@ -1,3 +1,4 @@
+from sheppy.launch.resolve import same
 from sheppy.manifest import Manifest
 from sheppy.profiles.models import Profile
 from sheppy.selection import SelectionState
@@ -15,6 +16,12 @@ class ProfileState:
     # --- selection passthroughs ---
     def select(self, node_name: str, alternative_id: str) -> None:
         self._selection.select(node_name, alternative_id)
+        # keep only overrides the new alternative declares, as reconcile() does
+        declared = self.selected_alt(node_name).params
+        kept = {k: v for k, v in self._overrides.pop(node_name, {}).items()
+                if k in declared}
+        if kept:
+            self._overrides[node_name] = kept
         self.is_dirty = True
 
     def clear(self, node_name: str) -> None:
@@ -44,7 +51,7 @@ class ProfileState:
             raise KeyError(
                 f"param '{param}' is not declared on the selected alternative "
                 f"for node '{node_name}'")
-        if value == alt.params[param]:
+        if same(value, alt.params[param]):
             self.clear_override(node_name, param)
             return
         self._overrides.setdefault(node_name, {})[param] = value
@@ -65,6 +72,10 @@ class ProfileState:
         merged = dict(alt.params)
         merged.update(self._overrides.get(node_name, {}))
         return merged
+
+    @property
+    def description(self) -> str:
+        return self._description
 
     # --- lifecycle ---
     def apply(self, selections: dict, overrides: dict,

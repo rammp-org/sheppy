@@ -142,8 +142,13 @@ class NodeList(ListView):
         for i, node in enumerate(self._manifest_nodes):
             cell = cells.get(node.name, RuntimeCell(st.Status.UNKNOWN))
             row = self.query_one(f"#node-{i}")
-            row.query_one(".col-status", Label).update(_status_markup(cell))
-            row.query_one(".col-usage", Label).update(cell.usage)
+            for col, text in (
+                (".col-status", _status_markup(cell)),
+                (".col-usage", cell.usage),
+            ):
+                label = row.query_one(col, Label)
+                if label.content != text:
+                    label.update(text)
 
     async def set_orphans(self, orphans: list) -> None:
         # Same orphans as last time (the usual status event): update the
@@ -159,6 +164,12 @@ class NodeList(ListView):
                 row.query_one(".col-alt", Label).update(p["spec"]["alt_id"])
             return
         self._orphans_built = False
+        n = len(self._manifest_nodes)
+        if self.index is not None and self.index >= n:
+            # The cursor sits on a row about to go; an index past the end
+            # makes the next Up raise inside ListView (#107). Moving it
+            # also re-posts NodeHighlighted, so the app forgets the orphan.
+            self.index = n - 1 if n else None
         for item in list(self.query(".orphan-divider, .orphan-row")):
             # Shielded: this runs in an exclusive worker that the next status
             # event cancels. Unshielded, the cancel reaches the row's own

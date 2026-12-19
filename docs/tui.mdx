@@ -37,10 +37,32 @@ and `worker` crashed, with the PROCESS tab open.
   [drifted](#drift), the selected alternative, its machine, and CPU and memory.
 - **Alternatives (middle):** the highlighted node's alternatives. `◉` marks
   the selected one; a node can also have none selected.
-- **Detail (right):** DETAIL shows the alternative's settings, TOPICS its
-  declared `publishes`/`subscribes`, PROCESS its live state and last output,
-  and YAML the raw manifest entry.
-- **Footer:** key hints, and whether `sheppyd` is running.
+- **Detail (right):** the tabs describe the highlighted alternative. DETAIL
+  shows its settings, TOPICS its declared `publishes`/`subscribes`, PROCESS
+  its live state and last output, and YAML the raw manifest entry. For the
+  selected alternative, DETAIL shows the params as fields you can edit (see
+  `p` below), with your edits applied. They are listed one per row under
+  `params`, with the values underlined; an edited param is yellow and shows
+  the manifest value after it, as in `fps  30  ← 15`. The params of an
+  alternative that isn't selected are plain text and can't be edited,
+  because edits apply only to the selected one. On the alternative `sheppyd`
+  last launched for the node, PROCESS shows its state, pid, exit code, and
+  last output, and under a `params changed` drift the params whose running
+  value differs. The last output holds up to the node's last 300 lines and
+  scrolls: with the mouse wheel, or with the arrow and page keys once you
+  click it or `Tab` to it. Other keys such as `x` and `r` still act on the
+  node. While the view is at the bottom it
+  follows new output; scrolled up, it holds still, without new output, until
+  you scroll back to the bottom. On the node's other
+  alternatives, PROCESS shows `not running` and names the alternative that
+  was launched and its state, as in `realsense crashed (exit 1)`. While the
+  node isn't supervised, PROCESS on the selected alternative says
+  `space to launch`, and on any other alternative just `not running`.
+- **Footer:** key hints, and whether `sheppyd` is running. On a narrow
+  terminal the hints are cut off from the right; the `sheppyd` status stays.
+
+The layout needs a terminal about 100 columns wide; below that the detail
+pane is squeezed first.
 
 ## Node states
 
@@ -50,7 +72,7 @@ and `worker` crashed, with the PROCESS tab open.
 | `◐` | launching | started, and still inside the launch grace period (2 s by default) |
 | `●` | running | alive past the launch grace period |
 | `◑` | stopping | a stop was requested; sheppy is escalating signals |
-| `✕` | crashed | exited on its own; the exit code is on the PROCESS tab |
+| `✕` | crashed | exited on its own; the exit code is on the PROCESS tab of the alternative that crashed |
 | `?` | unknown | `sheppyd` isn't running, so sheppy can't tell |
 
 Sheppy never restarts a crashed node by itself.
@@ -59,15 +81,16 @@ Sheppy never restarts a crashed node by itself.
 
 A `Δ` means what's running differs from what's selected (see
 [desired vs actual](../concepts#desired-vs-actual)). The PROCESS tab adds a
-`drift` line saying why:
+`drift` line saying why, on the selected alternative and on the one that was
+launched:
 
 | `drift` line | Meaning |
 |--------------|---------|
 | `Δ <alt> selected, not running` | the selected alternative isn't running: never launched, stopped, or crashed |
 | `Δ running <alt>, nothing selected` | `sheppyd` is running the node but nothing is selected for it |
 | `Δ running <alt>, selected <other>` | a different alternative is running than the one selected |
-| `Δ params differ: <names>` | the running process was launched with different values for these params |
-| `Δ launch command changed since start` | the selection now builds a different command than the one running, usually because the manifest was edited after launch |
+| `Δ params changed` | the selected params differ from the ones the process was launched with. The rows under it list each param that differs with the value it is running with, as in `fps: 15 running` (`—` for a param set only in the selection) |
+| `Δ launch command changed` | the selection now builds a different command than the one running with the same params, usually because the manifest was edited after launch |
 | `Δ running <alt>, not in this manifest` | the running alternative is no longer listed under this node |
 
 `space` on the node closes the gap by launching the selection.
@@ -77,18 +100,18 @@ A `Δ` means what's running differs from what's selected (see
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` | Move through the node list, or through the alternatives once you're in them |
-| `Enter` | On a node: move into its alternatives. On an alternative: select it, or de-select it if it's already selected, which leaves the node with nothing to launch |
+| `Enter` | On a node: move into its alternatives. On an alternative: select it, or de-select it if it's already selected, which leaves the node with nothing to launch and drops its param overrides. Selecting a different alternative keeps only the overrides for params it also declares |
 | `Esc` | Back to the node list |
 | `1`–`4` | Switch detail tab: DETAIL, TOPICS, PROCESS, YAML |
 | `space` | Apply the selection to the highlighted node: launch the selected alternative, restarting the node if it's already running, or stop the node if nothing is selected |
 | `x` | Stop the highlighted node |
-| `r` | Restart the highlighted node with the command it was launched with. To apply a param edit, use `space` |
-| `Shift+L` | Apply the whole selection: shows a plan of starts, restarts, and stops, then asks to confirm. Nodes from other manifests are left alone |
+| `r` | Restart the highlighted node with the alternative, params, and command it was launched with. If the selection differs, a warning under `e` says so and how, as on the [drift](#drift) line. To apply a param edit, use `space` |
+| `Shift+L` | Apply the whole selection: shows a plan of starts, restarts, and stops, then asks to confirm. Running nodes whose names aren't in this manifest are left alone (it matches by name), and so is a selected node whose launcher fails to resolve (the failure shows under `e`) |
 | `Shift+X` | Stop everything `sheppyd` is running, including nodes from other manifests (asks to confirm) |
 | `!` | Copy running: set the selection to what's running. Press `s` to save it |
 | `s` | Save the selection and param overrides as a [profile](../profiles) |
-| `l` | Load a profile (`Enter` loads, `d` deletes) |
-| `p` | Edit the highlighted node's params — the ones its selected alternative lists in the manifest |
+| `l` | Load a profile (`Enter` loads, `d` deletes); asks first if there are unsaved changes |
+| `p` | Edit the highlighted node's params, the ones its selected alternative lists in the manifest: moves the cursor to the first param field on the DETAIL tab. Type a value and press `Enter` to apply it; the text is read as YAML, so `30` is a number and `"30"` a string. `Esc` puts the value back and returns to the alternatives; leaving the field any other way also puts it back. `Tab` and `Shift+Tab` move between fields. Paste a value with your terminal's paste key (`Ctrl+Shift+V` in most Linux terminals, `Cmd+V` on macOS); `Ctrl+V` only pastes text copied inside sheppy. While a field has the cursor, keys type into it and don't run commands, and the footer lists the keys for editing instead of the usual ones |
 | `e` | Show or hide the error overlay: manifest errors and launch warnings |
 | `q` or `Ctrl+Q` | Quit. Running nodes keep running |
 
@@ -98,15 +121,23 @@ If `sheppyd` is running nodes that aren't in the manifest you opened — started
 from another manifest, say — they appear under a `─ not in this manifest ─`
 divider. You can stop one with `x` and read its logs, but `space`, `r`, and
 `p` don't apply, and `Shift+L` leaves them alone. `Shift+X` and `sheppy down`
-stop them along with everything else.
+stop them along with everything else. While the TUI has lost `sheppyd`, the
+orphan rows are hidden; they come back when it reconnects.
 
 ## Errors
 
 A manifest with errors in some entries still opens: the errors are listed in
-the overlay (`e`) and the rest stays browsable. If the file is missing or
-isn't valid YAML, `sheppy` prints the error and exits instead. The same holds for profiles: a corrupt
-profile file or one that has drifted from the manifest surfaces warnings in the
-overlay and the applicable remainder still loads.
+the overlay (`e`) and the rest stays browsable. An alternative with errors,
+or any alternative of a node with errors (an invalid `name`, a bad
+`select`), can be selected but not launched: `space` and `Shift+L` refuse it, leave the
+node as it is, and put the error in the overlay. If the file is missing,
+unreadable, isn't valid YAML, or isn't a YAML mapping, `sheppy` prints the
+error and exits instead.
+
+Profile problems also go to the overlay. A profile that can't be loaded at
+all (invalid YAML, not a mapping) leaves the selection unchanged. A profile
+with a bad section, or one that has drifted from the manifest, loads what
+still applies and lists what it dropped.
 
 ## Colors washed out over SSH?
 

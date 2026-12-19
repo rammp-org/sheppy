@@ -45,6 +45,13 @@ except AttributeError:
         return fd
 
 
+def _boot_ticks() -> int:
+    """Now, in the units of a process's start time (/proc/<pid>/stat
+    field 22): clock ticks since boot."""
+    return (time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            // (10**9 // os.sysconf("SC_CLK_TCK")))
+
+
 class Supervised:
     """Common supervision surface: state, stop escalation, exit event."""
 
@@ -59,6 +66,7 @@ class Supervised:
         self._on_state = on_state
         self._stop_requested = False
         self._exited = asyncio.Event()
+        self._exit_ticks = 0           # when the leader's exit was seen
         self.adopted = False
 
     def _set(self, state: str) -> None:
@@ -66,27 +74,46 @@ class Supervised:
         self._on_state(self)
 
     async def stop(self) -> None:
-        if self.pid is None or self._exited.is_set():
+        if self.pid is None:
             return
-        self._stop_requested = True
-        self._set(STOPPING)
-        escalation = ((signal.SIGINT, self._cfg.stop_grace),
-                      (signal.SIGTERM, self._cfg.kill_grace))
-        for sig, grace in escalation:
-            self._signal_group(sig)
-            if await self._exited_within(grace):
+        if self._exited.is_set():
+            # The leader is gone, but a helper in its session may have
+            # outlived a crash and still hold the hardware (#163). Clear it
+            # out with the same escalation; the run's state stays as it is.
+            if not self._session_groups(self._exit_ticks):
                 return
-        self._signal_group(signal.SIGKILL)
+        else:
+            self._stop_requested = True
+            self._set(STOPPING)
+        # SIGINT goes to the leader's group only, so a leader that stops
+        # children it moved to their own group (xinit) can do so in order.
+        # Anything left in the session after stop_grace is escalated (#265).
+        self._signal({self.pid}, signal.SIGINT)
+        if await self._session_gone_within(self._cfg.stop_grace):
+            return
+        self._signal(self._session_groups(), signal.SIGTERM)
+        if await self._session_gone_within(self._cfg.kill_grace):
+            return
+        self._signal(self._session_groups(), signal.SIGKILL)
         await self._exited.wait()
+        # SIGKILL can't be ignored; anything left is only waiting to be
+        # reaped. Don't hold the node's lock forever if that never happens.
+        await self._session_gone_within(self._cfg.kill_grace)
+
+    def cancel_start(self) -> None:
+        """Abort a start still in progress. Spawning a child returns at
+        once, so only DetachedSupervisor has one to abort."""
 
     async def wait(self) -> None:
         await self._exited.wait()
 
-    def _signal_group(self, sig: int) -> None:
-        try:
-            os.killpg(self.pid, sig)       # pgid == pid (new session)
-        except ProcessLookupError:
-            pass
+    @staticmethod
+    def _signal(groups, sig: int) -> None:
+        for pgid in groups:
+            try:
+                os.killpg(pgid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
 
     async def _exited_within(self, grace: float) -> bool:
         try:
@@ -94,6 +121,45 @@ class Supervised:
             return True
         except asyncio.TimeoutError:
             return False
+
+    def _session_groups(self, started_by: "int | None" = None) -> set:
+        """The process groups in the leader's session (sid == pid), which
+        keeps a child that left the group with setpgid, like xinit's
+        client (#265). With started_by, only groups with a member started
+        by that tick: once the session empties its pid may lead a new,
+        unrelated session, which must never be signalled (#163).
+
+        Scans twice: a member can fork and exit between one scan's listing
+        of /proc and its read of that member's stat, hiding its child."""
+        groups = set()
+        for _ in range(2):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as f:
+                        fields = f.read().rsplit(b")", 1)[1].split()
+                except OSError:            # it just exited
+                    continue
+                pgid, sid = int(fields[2]), int(fields[3])
+                started = int(fields[19])
+                if sid == self.pid and (started_by is None
+                                        or started <= started_by):
+                    groups.add(pgid)
+        return groups
+
+    async def _session_gone_within(self, grace: float) -> bool:
+        """True once the leader has exited *and* its session is empty. The
+        leader dying is not enough: a helper it spawned may have ignored
+        the signal and still hold the hardware (#89, #265)."""
+        deadline = time.monotonic() + grace
+        if not await self._exited_within(grace):
+            return False
+        while self._session_groups():
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
 
 
 class ManagedProcess(Supervised):
@@ -105,22 +171,38 @@ class ManagedProcess(Supervised):
         fd = self.log.open_run()
         try:
             proc = await asyncio.create_subprocess_exec(
-                *self.spec["argv"],
+                *self.spec["descriptor"]["start"],
                 stdout=fd, stderr=fd, stdin=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
                 env={**os.environ, **_CHILD_ENV},
                 preexec_fn=_unlimited_core if self._cfg.coredumps else None)
+        except (OSError, ValueError, TypeError) as e:
+            # Not found, not executable, a non-string argv element
+            # (TypeError): the node never ran. Say why where the operator
+            # looks (#93); if even that write fails, the state still tells.
+            try:
+                os.write(fd, f"sheppyd: cannot start: {e}\n".encode())
+            except OSError:
+                pass
+            proc = None
         finally:
             os.close(fd)                   # the child holds its own copy
+        if proc is None:
+            self.started_at = time.time()
+            self.log.read_new()            # the reason, into the ring
+            self._exited.set()
+            self._set(CRASHED)
+            return
         self.pid = proc.pid
         self.started_at = time.time()
         self._stop_requested = False
         self._exited = asyncio.Event()
         self.exit_code = None
-        self._set(LAUNCHING)
         # The loop holds only weak refs to tasks; dropping this reference
-        # could GC a live watcher and silently kill supervision.
+        # could GC a live watcher and silently kill supervision. Created
+        # before the state report so a failing report (#86) can't either.
         self._watch_task = asyncio.ensure_future(self._watch(proc))
+        self._set(LAUNCHING)
 
     async def _watch(self, proc) -> None:
         try:
@@ -132,6 +214,7 @@ class ManagedProcess(Supervised):
             rc = await proc.wait()
         self.exit_code = rc
         self.log.read_new()                # capture dying words in the ring
+        self._exit_ticks = _boot_ticks()
         self._exited.set()
         self._set(STOPPED if self._stop_requested else CRASHED)
 
@@ -156,6 +239,7 @@ class AdoptedProcess(Supervised):
         loop.remove_reader(self._pidfd)
         os.close(self._pidfd)
         self.log.read_new()
+        self._exit_ticks = _boot_ticks()
         self._exited.set()
         self._set(STOPPED if self._stop_requested else CRASHED)
 
@@ -180,6 +264,7 @@ class DetachedSupervisor(Supervised):
         self._reset_cmd = d.get("reset")
         self._watch_cmd = d.get("watch")
         self._poll_cmd = d.get("poll")
+        self._alive_cmd = d.get("alive")
         self._stop_cmd = d.get("stop")
         self._logs_cmd = d.get("logs")
         self._stats_cmd = d.get("stats")
@@ -189,48 +274,103 @@ class DetachedSupervisor(Supervised):
         self._watch_task = None
         self._watch_proc = None
         self._logs_proc = None
+        self._starting = False
+        self._start_proc = None
         self.adopted = False
 
-    async def _run_once(self, argv, capture=False):
+    async def _run_once(self, argv, capture=False,
+                        stderr=asyncio.subprocess.DEVNULL):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=(asyncio.subprocess.PIPE if capture
                         else asyncio.subprocess.DEVNULL),
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=stderr,
                 stdin=asyncio.subprocess.DEVNULL)
         except (OSError, ValueError):
             return 127, b""
         out, _ = await proc.communicate()
         return proc.returncode, (out or b"")
 
-    async def _open_logs(self):
+    async def _run_start(self, fd) -> int:
+        # Its own session, so cancel_start() can kill the whole group: a
+        # `sh -c` and the `docker pull` under it.
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self._start_cmd, stdout=asyncio.subprocess.DEVNULL,
+                stderr=fd, stdin=asyncio.subprocess.DEVNULL,
+                start_new_session=True)
+        except (OSError, ValueError):
+            return 127
+        self._start_proc = proc
+        if self._stop_requested:           # cancelled while spawning
+            self._kill_start()
+        try:
+            return await proc.wait()
+        finally:
+            self._start_proc = None
+
+    def cancel_start(self) -> None:
+        """Kill a `start` that is still running; start() then cleans up and
+        ends STOPPED (#189)."""
+        if not self._starting or self._stop_requested:
+            return
+        self._stop_requested = True
+        self._set(STOPPING)
+        self._kill_start()
+
+    def _kill_start(self) -> None:
+        proc = self._start_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    async def _open_logs(self, fd) -> None:
         if not self._logs_cmd:
             return
-        fd = self.log.open_run()
         try:
             self._logs_proc = await asyncio.create_subprocess_exec(
                 *self._logs_cmd, stdout=fd, stderr=fd,
                 stdin=asyncio.subprocess.DEVNULL)
         except (OSError, ValueError):
             self._logs_proc = None
-        finally:
-            os.close(fd)
 
     async def start(self) -> None:
         self._stop_requested = False
         self._exited = asyncio.Event()
         self.exit_code = None
         self.started_at = time.time()
-        if self._reset_cmd:
-            await self._run_once(self._reset_cmd)          # best-effort cleanup
-        rc, _ = await self._run_once(self._start_cmd)
-        if rc != 0:
-            self._set(CRASHED)                             # launch failed
-            self._exited.set()
-            return
-        await self._open_logs()
+        # Launching from here, not after `start` returns: a `docker run`
+        # may pull for minutes, and status and the state file must show
+        # the unit as pending so a daemon death mid-start can re-adopt it.
         self._set(LAUNCHING)
+        # The run log opens before `start` so a failed launch (image
+        # missing, port in use) leaves the runtime's error in `sheppy logs`.
+        fd = self.log.open_run()
+        self._starting = True
+        try:
+            if self._reset_cmd:                            # best-effort cleanup
+                await self._run_once(self._reset_cmd, stderr=fd)
+            rc = None if self._stop_requested else await self._run_start(fd)
+            if self._stop_requested:
+                # Stopped mid-start: clear whatever the start left behind (a
+                # created container, or a unit it finished bringing up).
+                cleanup = self._reset_cmd or self._stop_cmd
+                if rc is not None and cleanup:
+                    await self._run_once(cleanup, stderr=fd)
+                self._finish(None)
+                return
+            if rc != 0:
+                self.log.read_new()
+                self._set(CRASHED)                         # launch failed
+                self._exited.set()
+                return
+            await self._open_logs(fd)
+        finally:
+            self._starting = False
+            os.close(fd)
         self._watch_task = asyncio.ensure_future(
             self._watch() if self._watch_cmd else self._poll())
 
@@ -254,7 +394,19 @@ class DetachedSupervisor(Supervised):
             if not self._stop_requested:
                 self._set(RUNNING)
             out, _ = await comm
+        if await self._up_again():
+            # Restarted outside sheppy (`docker restart`, #220): follow it.
+            self.log.read_new()
+            self._reap_logs()
+            await self.reattach()
+            return
         self._finish(_parse_exit(out))
+
+    async def _up_again(self) -> bool:
+        if self._stop_requested or not self._alive_cmd:
+            return False
+        rc, _ = await self._run_once(self._alive_cmd)
+        return rc == 0 and not self._stop_requested    # stop may land meanwhile
 
     async def _poll(self) -> None:
         try:
@@ -294,12 +446,14 @@ class DetachedSupervisor(Supervised):
         self._stop_requested = True
         self._set(STOPPING)
         if self._stop_cmd:
-            await self._run_once(self._stop_cmd)
-            await self._exited.wait()
-            return
-        # No stop command: we have no way to tell the unit to exit, so
-        # don't block forever on a watch/poll loop that may never observe
-        # that. Force the transition and reap the watcher ourselves.
+            rc, _ = await self._run_once(self._stop_cmd)
+            if rc == 0 and await self._exited_within(
+                    self._cfg.stop_grace + self._cfg.kill_grace):
+                return
+        # No stop command, or it failed / the unit outlived the grace: we
+        # have no way to tell the unit to exit, so don't block forever on a
+        # watch/poll loop that may never observe that. Force the transition
+        # and reap the watcher ourselves.
         if self._watch_task is not None:
             self._watch_task.cancel()
         # Cancelling the task only stops us awaiting it; a long-running
@@ -312,6 +466,18 @@ class DetachedSupervisor(Supervised):
                 pass
         self._finish(None)
 
+    def release(self) -> None:
+        """Kill the watch and logs followers but leave the unit running. A
+        start still in progress is killed too: a unit it brings up after
+        sheppyd exits is one the next daemon can't adopt."""
+        self._kill_start()
+        for proc in (self._watch_proc, self._logs_proc):
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+
     def mark_adopted(self, started_at) -> None:
         self._stop_requested = False
         self._exited = asyncio.Event()
@@ -321,6 +487,11 @@ class DetachedSupervisor(Supervised):
         self.state = RUNNING
 
     async def reattach(self) -> None:
-        await self._open_logs()
+        if self._logs_cmd:
+            fd = self.log.open_run()
+            try:
+                await self._open_logs(fd)
+            finally:
+                os.close(fd)
         self._watch_task = asyncio.ensure_future(
             self._watch() if self._watch_cmd else self._poll())

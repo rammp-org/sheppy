@@ -32,6 +32,27 @@ def test_clear_drops_the_nodes_overrides():
     assert st.to_profile("p").overrides == {}
 
 
+def test_select_keeps_only_overrides_the_new_alternative_declares():
+    # Like reconcile(): a key the new alternative lacks would reach its
+    # launcher and the saved profile.
+    st = ProfileState(Manifest(machines=[], nodes=[
+        Node(name="camera", alternatives=[
+            Alternative(id="mock", kind="process", command="true",
+                        params={"fps": 15, "noise": 0.1}),
+            Alternative(id="real", kind="process", command="true",
+                        params={"fps": 30}),
+            Alternative(id="bag", kind="process", command="true"),
+        ]),
+    ]))
+    st.select("camera", "mock")
+    st.override("camera", "fps", 60)
+    st.override("camera", "noise", 0.5)
+    st.select("camera", "real")
+    assert st.effective_params("camera") == {"fps": 60}
+    st.select("camera", "bag")
+    assert st.to_profile("p").overrides == {}
+
+
 def test_override_and_effective_params():
     st = ProfileState(_manifest())
     st.select("camera", "mock")
@@ -100,8 +121,27 @@ def test_apply_with_description_round_trips_to_profile():
     assert st.to_profile("p").description == "hello"
 
 
+def test_description_property_exposes_the_applied_one():
+    st = ProfileState(_manifest())
+    assert st.description == ""
+    st.apply({}, {}, "p", description="hello")
+    assert st.description == "hello"
+
+
 def test_apply_without_description_clears_previous_description():
     st = ProfileState(_manifest())
     st.apply({}, {}, "p", description="hello")
     st.apply({}, {}, "p")
     assert st.to_profile("p").description == ""
+
+
+def test_override_that_only_changes_the_type_is_kept():
+    # 15 == 15.0 and 1 == True in Python; ROS reads them as other types (#230)
+    m = Manifest(machines=[], nodes=[Node(name="camera", alternatives=[
+        Alternative(id="mock", kind="process", command="true",
+                    params={"fps": 15, "on": 1})])])
+    st = ProfileState(m)
+    st.select("camera", "mock")
+    st.override("camera", "fps", 15.0)
+    st.override("camera", "on", True)
+    assert st.to_profile("p").overrides == {"camera": {"fps": 15.0, "on": True}}

@@ -29,10 +29,10 @@ machines:
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
-| `name` | **yes** | string | Referenced by an alternative's `machine:`. Must be unique; the loader errors if empty or missing. |
+| `name` | **yes** | string | Referenced by an alternative's `machine:`. Must be unique; the loader errors if empty, missing, or duplicated. An alternative whose `machine:` names a duplicated machine is not launched. Any string is accepted, unlike a node `name`: a machine name is only matched against `machine:` and shown in the TUI, never used as a container name or path. |
 | `host` | **yes** | string | Stored on the machine record. The loader errors if empty or missing. |
 | `user` | **yes** | string | Stored on the machine record. The loader errors if empty or missing; see [below](#things-that-surprise-people). |
-| `ros_setup` | no | string | Path to a setup file `source`d before the command of any `executable`, `launch_file`, or `process` alternative whose `machine:` names this machine. `~` is expanded. See [ROS integration](../ros-integration#sourcing-per-alternative-with-ros_setup). |
+| `ros_setup` | no | string | Path to a setup file `source`d before the command of any `executable`, `launch_file`, or `process` alternative whose `machine:` names this machine. `~` is expanded; a relative path is resolved against the manifest's directory. See [ROS integration](../ros-integration#sourcing-per-alternative-with-ros_setup). |
 
 <Callout type="warning">
 **Multi-machine launch isn't ready yet.** Every node runs on the machine where
@@ -52,7 +52,7 @@ nodes:
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
-| `name` | **yes** | string | Must be unique across the manifest; the loader errors on a duplicate. |
+| `name` | **yes** | string | Must be unique across the manifest; the loader errors on a duplicate, and none of the nodes with that name is launched. Must match `[A-Za-z0-9][A-Za-z0-9_.-]*` (letters, digits, `_`, `.`, `-`; no spaces or `/`), because it becomes the docker container name `sheppy-<node>` and the scratch directory `~/.sheppy/scratch/<node>`. |
 | `description` | no | string | Stored, but rendered nowhere in the TUI today. |
 | `select` | no | string | Defaults to `single`, the only accepted value — see [below](#things-that-surprise-people). |
 | `alternatives` | **yes** | non-empty list of [alternative](#alternatives) | The interchangeable ways to do this job. |
@@ -63,12 +63,12 @@ Common fields, valid regardless of `kind`:
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
-| `id` | **yes** | string | Unique within its node; the loader errors on a duplicate. |
+| `id` | **yes** | string | Unique within its node; the loader errors on a duplicate, and none of the alternatives with that id is launched. Must match `[A-Za-z0-9][A-Za-z0-9_.-]*`, the same rule as a node `name`. |
 | `kind` | **yes** | string | Must name a registered launcher — one of `executable`, `launch_file`, `process`, `docker`, or a kind added by a third-party plugin. |
 | `machine` | no | string | Must name a declared machine (validated). Selects that machine's `ros_setup` to source before the command, and is shown in the TUI's host column and detail panel. It does **not** launch the command remotely — see [below](#things-that-surprise-people). |
-| `params` | no | mapping | How it's used depends on `kind` — see the per-kind sections below. |
-| `publishes` | no | list of string | Documentation only — see [below](#things-that-surprise-people). |
-| `subscribes` | no | list of string | Documentation only — see [below](#things-that-surprise-people). |
+| `params` | no | mapping | How it's used depends on `kind` — see the per-kind sections below. The loader errors if it is not a mapping. A value YAML reads as a date, such as `2024-01-01`, is passed as that text. A timestamp is passed in normalised form (`2024-01-01T10:00:00Z` becomes `2024-01-01 10:00:00+00:00`); quote it to keep the text as written. |
+| `publishes` | no | list of string | Documentation only — see [below](#things-that-surprise-people). The loader errors if it is not a list. |
+| `subscribes` | no | list of string | Documentation only — see [below](#things-that-surprise-people). The loader errors if it is not a list. |
 
 Everything else in an alternative's mapping is kind-specific — `package`,
 `executable`, `launch_file`, `command`, `container`, `compose` — documented
@@ -99,7 +99,7 @@ Runs `ros2 run <package> <executable>`.
 |---|---|---|
 | `package` | **yes** | ROS package name. |
 | `executable` | **yes** | Executable name within the package. |
-| `params` | no | Appended as `--ros-args -p key:=value` for each entry. |
+| `params` | no | Appended as `--ros-args -p key:=value` for each entry. The value is written as JSON, which ROS reads as YAML, so a string such as `"007"` stays a string. |
 
 ### `launch_file` (core)
 
@@ -109,7 +109,7 @@ Runs `ros2 launch <package> <launch_file>`.
 |---|---|---|
 | `package` | **yes** | ROS package name. |
 | `launch_file` | **yes** | Launch file name within the package. |
-| `params` | no | Appended as `key:=value` for each entry. These are launch arguments, so the launch file must declare them. |
+| `params` | no | Appended as `key:=value` for each entry. A string value is passed as written; any other value is written as JSON. These are launch arguments, so the launch file must declare them. |
 
 ### `process` (core)
 
@@ -150,6 +150,7 @@ The same table applies to an inline `container` and to a service read from a
 | `environment`, `env_file` | `-e`, `--env-file` |
 | `volumes`, `tmpfs`, `volumes_from`, `read_only` | `-v` (short and long form), `--tmpfs`, `--volumes-from`, `--read-only` |
 | `devices`, `device_cgroup_rules`, `gpus` | `--device`, `--device-cgroup-rule`, `--gpus` (short form only, e.g. `gpus: all`) |
+| `deploy.resources.reservations.devices` | `--gpus`, for each entry whose `capabilities` include `gpu`: `count: all` (or no count) → `--gpus all`, `count: 2` → `--gpus 2`, `device_ids: ["0", "1"]` → `--gpus "device=0,1"`. Further capabilities are carried: `capabilities: [gpu, compute, video]` → `--gpus all,"capabilities=compute,video"`. Setting both `count` and `device_ids` is an error, as in compose. Every other `deploy` sub-key is ignored with a warning; `deploy.replicas` above 1 is an error. |
 | `network_mode`, `ipc`, `pid`, `uts`, `userns_mode`, `cgroup`, `cgroupns_mode` | `--network`, `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroupns` |
 | `ports`, `expose` | `-p` (short `host:container` form only), `--expose` |
 | `hostname`, `domainname`, `mac_address`, `extra_hosts`, `dns`, `dns_search`, `dns_opt` | `--hostname`, `--domainname`, `--mac-address`, `--add-host`, `--dns`, `--dns-search`, `--dns-option` |
@@ -159,10 +160,22 @@ The same table applies to an inline `container` and to a service read from a
 | `mem_limit`, `mem_reservation`, `memswap_limit`, `mem_swappiness`, `oom_kill_disable`, `oom_score_adj` | `--memory`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--oom-kill-disable`, `--oom-score-adj` |
 | `labels`, `label_file`, `annotations` | `--label`, `--label-file`, `--annotation` |
 | `working_dir`, `init`, `tty`, `stdin_open`, `stop_signal` | `-w`, `--init`, `--tty`, `--interactive`, `--stop-signal` |
-| `runtime`, `platform`, `isolation`, `cgroup_parent`, `storage_opt`, `pull_policy` | `--runtime`, `--platform`, `--isolation`, `--cgroup-parent`, `--storage-opt`, `--pull` |
+| `runtime`, `platform`, `isolation`, `cgroup_parent`, `storage_opt` | `--runtime`, `--platform`, `--isolation`, `--cgroup-parent`, `--storage-opt` |
+| `pull_policy` | `--pull`; see [Image pulls](#image-pulls) for what happens when it is unset or `prefer_latest`. |
 
 `ulimits` accepts both compose forms — `rtprio: 99` becomes `--ulimit rtprio=99`,
 and `nofile: {soft: 1024, hard: 4096}` becomes `--ulimit nofile=1024:4096`.
+
+`environment` and `labels` mapping values are spelled as YAML spells them:
+`DEBUG: true` becomes `-e DEBUG=true` and `RATE: 30` becomes `-e RATE=30`. A
+key with no value (`FOO:` in the mapping form, `- FOO` in the list form)
+becomes a bare `-e FOO`, so docker takes `FOO` from `sheppyd`'s environment.
+
+`entrypoint` follows compose: the first element becomes `--entrypoint` and the
+rest go in front of `command`, so `entrypoint: [/bin/sh, -c]` with
+`command: "echo hi"` runs `--entrypoint /bin/sh … -c echo hi`. A string form is
+shell-split like `command`; `[]` or `""` overrides the image's entrypoint with
+nothing.
 
 **Keys sheppy ignores, with a warning** naming the reason: `restart`,
 `depends_on`, `healthcheck`, `stop_grace_period`, `post_start`, `pre_stop`
@@ -174,12 +187,66 @@ and `nofile: {soft: 1024, hard: 4096}` becomes `--ulimit nofile=1024:4096`.
 **Any other key is a validation error**, with a `did you mean` suggestion —
 `ulimit: 99` is rejected rather than silently dropped. For an inline
 `container` the error fails manifest validation; for a `compose` reference it
-surfaces as a warning when the node launches.
+surfaces as a warning when you try to launch the node, and the node is not
+started. The same applies to a `compose` reference whose file or service does
+not exist, or whose service has no `image`.
 
-**Relative host paths** in `volumes` and `env_file` are passed to `docker run`
-unchanged, so they resolve against `sheppyd`'s working directory, not the
-manifest's. Use absolute paths. The `compose` `file` path is the exception: it
-is resolved relative to the manifest.
+**Relative host paths** in `volumes` (bind sources that are `.` or `..`, or
+start with `./`, `../`, or `~`, in short or long form, so `.:/app` works) and
+`env_file` are resolved the way compose
+resolves them: against the manifest's directory for an inline `container`,
+and against the compose file's directory for a `compose` service. Named
+volumes and absolute paths are passed through unchanged. The `compose` `file`
+path itself is resolved relative to the manifest.
+
+#### Image pulls
+
+By default (no `pull_policy`), every launch of a docker node runs
+`docker pull <image>` before `docker run`, so a moving tag such as `:latest`
+picks up a newly pushed build; only changed layers are downloaded. `sheppy up`
+leaves a running node with an unchanged command alone, so use
+`sheppy restart <node>` to pick up a new build. The pull's output is in the
+node's log, and the node shows as launching while it runs. If the pull fails
+(no network, registry down) and the image is already on the machine, the node
+starts from the cached image and the log says so. If the image is not on the
+machine, the launch fails with docker's error in the log.
+
+Each launch waits for the pull. On a machine that cannot reach the registry,
+the pull can take a while to fail before the cached image is used. A registry
+that accepts connections but never answers holds the launch indefinitely;
+`sheppy down` or `sheppy restart` of that node kills the pull. Set
+`pull_policy: missing` on machines without registry access.
+
+`pull_policy` overrides this:
+
+| `pull_policy` | Behaviour |
+|---|---|
+| `always` | Pull on every launch; the launch fails if the pull fails. |
+| `missing` | Pull only if the image is not on the machine. |
+| `never` | Never pull; the launch fails if the image is not on the machine. |
+| `prefer_latest` | The same as no `pull_policy`: pull on every launch, and start from the cached image if the pull fails. |
+
+`prefer_latest` is a sheppy value, not a compose one: a compose file that
+uses it is rejected by `docker compose`.
+
+`if_not_present` is accepted as a synonym for `missing`. Compose's other
+values (`build`, `daily`, `weekly`, `every_<duration>`) are errors, reported
+when the manifest is checked for an inline `container` and at launch for a
+`compose` file.
+
+#### Variable interpolation in compose files
+
+A value in a `compose` file can reference an environment variable as `${VAR}`
+or `${VAR:-default}`. `${VAR}` expands to the variable's value, or to an empty
+string if it is unset; `${VAR:-default}` expands to `default` if it is unset
+or empty. Values come from the environment of the `sheppy` command that
+launches the node (your shell), not from `sheppyd`'s. Write `$$` for a literal
+`$`, for example `command: echo $$HOME` passes `echo $HOME` to the container;
+nothing after `$$` is expanded, so `$${TAG}` becomes `${TAG}`. Those are the
+only forms sheppy handles. The rest of compose's grammar (`$VAR`,
+`${VAR-default}`, `${VAR:?error}`, `${VAR:+alt}`) is passed to docker
+literally, with a warning naming the value when the node is launched. Values
+in an inline `container` are not interpolated at all.
 
 
 ## Things that surprise people
@@ -196,8 +263,9 @@ is resolved relative to the manifest.
   missing or empty, same as `name` and `host`.
 - **`select:` accepts exactly one value: `single`.** Anything else is a
   validation error.
-- **`params` on a `process` alternative are ignored**, with a warning at
-  load time — `process` runs `command` verbatim and has nowhere to splice
+- **`params` on a `process` alternative are ignored**, with a warning when
+  the alternative is launched (not at load time; the manifest validates
+  clean) — `process` runs `command` verbatim and has nowhere to splice
   parameters in.
 - **`publishes`/`subscribes` are documentation only.** sheppy stores and
   displays them but never checks them against the live ROS graph — nothing
@@ -207,6 +275,13 @@ is resolved relative to the manifest.
   column and detail panel — but `sheppyd` itself always runs locally, and
   the `docker` launcher doesn't read `alt.machine`, so container
   alternatives get no `ros_setup` sourcing at all.
+- **The default pull overrides a locally built image.** After
+  `docker build -t myorg/arm-driver:latest .`, a launch pulls
+  `myorg/arm-driver:latest` from the registry, and if that name exists there
+  the registry's copy replaces your build. If the name is in no
+  registry, the pull fails and the node starts from the local build, with
+  the failure in its log on every launch. Set `pull_policy: never` on the
+  node to keep and run the local build; see [Image pulls](#image-pulls).
 - **Nodes get `sheppyd`'s environment, not your current shell's.** `sheppyd`
   took it from the terminal that first launched something. See
   [ROS integration](../ros-integration#where-your-nodes-get-their-environment).

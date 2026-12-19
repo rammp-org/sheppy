@@ -4,6 +4,7 @@ import pytest
 from sheppy.manifest import load_manifest
 from sheppy.tui.app import SheppyApp
 from sheppy.tui.daemon_modals import ConvergeModal
+from sheppy.tui.widgets import status as st
 from tests.tui._fake_daemon import FakeDaemonClient, payload
 
 MANIFEST = "examples/cockpit-demo.yaml"
@@ -32,6 +33,14 @@ def _relaunched_differently():
     return p
 
 
+def _params_differ_same_command():
+    # e.g. a process-kind node, which ignores params: restarting would run
+    # the same command, so it hasn't drifted.
+    p = payload("camera", "running", alt="realsense")
+    p["spec"]["params"] = {**p["spec"]["params"], "enable_depth": False}
+    return p
+
+
 @pytest.mark.parametrize("selected, running, reason", [
     (None, None, None),
     ("realsense", payload("camera", "running", alt="realsense"), None),
@@ -44,9 +53,10 @@ def _relaunched_differently():
      "running mock_camera, selected realsense"),
     ("realsense", payload("camera", "running", alt="realsense",
                           params={"enable_depth": False}),
-     "params differ: enable_depth"),
+     "params changed"),
+    ("realsense", _params_differ_same_command(), None),
     ("realsense", _relaunched_differently(),
-     "launch command changed since start"),
+     "launch command changed"),
     ("realsense", payload("camera", "running", alt="bag_v9"),
      "running bag_v9, not in this manifest"),
 ])
@@ -88,6 +98,26 @@ async def test_converge_all_shows_plan_then_executes():
         assert launches and launches[-1]["spec"]["node"] == "camera"
 
 
+async def test_long_plan_fits_the_screen_with_the_hint_visible():
+    # #113: a 30-action plan made a 36-row dialog on a 30-row terminal,
+    # with the confirm hint and the last actions off screen.
+    app = make_app(FakeDaemonClient())
+    results: list = []
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        actions = [("start", f"node_{i}") for i in range(30)]
+        app.push_screen(ConvergeModal(actions), results.append)
+        await pilot.pause()
+        screen = app.screen.region
+        assert screen.contains_region(app.screen.query_one("#dialog").region)
+        hint = app.screen.query_one(".dialog-hint")
+        assert "enter apply" in str(hint.content)
+        assert screen.contains_region(hint.region)
+        await pilot.press("enter")            # the scrolling body must not eat it
+        await pilot.pause()
+        assert results == [True]
+
+
 async def test_converge_all_escape_touches_nothing():
     fake = FakeDaemonClient()
     app = make_app(fake)
@@ -111,6 +141,29 @@ async def test_converge_all_when_converged_warns():
         assert any("already converged" in w for w in app._runtime_warnings)
 
 
+async def test_converge_all_keeps_an_event_newer_than_its_status_reply():
+    # A crash event read with the status reply is newer than the reply;
+    # Apply All must not put the older "running" back (#259).
+    fake = FakeDaemonClient({"camera": payload("camera", "running",
+                                               alt="realsense")})
+    request = fake.request
+
+    async def request_then_crash(op, **kw):
+        reply = await request(op, **kw)
+        if op == "status":
+            fake.push(payload("camera", "crashed", alt="realsense"))
+        return reply
+    app = make_app(fake)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        fake.request = request_then_crash     # Apply All's request only
+        await pilot.press("L")
+        await pilot.pause()
+        assert app.actual["camera"]["state"] == "crashed"
+        assert st.glyph(st.Status.CRASHED) in \
+            str(app.query_one("#node-0 .col-status").content)
+
+
 async def test_converge_all_leaves_orphans_alone():
     fake = FakeDaemonClient({"old_recorder": payload("old_recorder",
                                                      "running")})
@@ -122,6 +175,92 @@ async def test_converge_all_leaves_orphans_alone():
         await pilot.press("enter")
         await pilot.pause()
         assert not any(op == "stop" for op, _ in fake.requests)
+
+
+async def test_converge_all_leaves_unresolved_nodes_alone(monkeypatch):
+    # camera is selected and running; its launcher now fails to resolve.
+    # Apply-all must not stop it (#98): it stays out of the plan, and the
+    # unselected lidar is still stopped.
+    fake = FakeDaemonClient({
+        "camera": payload("camera", "running", alt="realsense"),
+        "lidar": payload("lidar", "running"),
+    })
+    app = make_app(fake)
+    monkeypatch.setattr("sheppy.tui.app.resolve",
+                        lambda *a, **kw: (None, ["boom"]))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.state.select("camera", "realsense")
+        await pilot.press("L")
+        await pilot.pause()
+        assert isinstance(app.screen, ConvergeModal)
+        text = " ".join(str(s.content) for s in app.screen.query("Static"))
+        assert "camera" not in text
+        await pilot.press("enter")
+        await pilot.pause()
+        stopped = [kw["node"] for op, kw in fake.requests if op == "stop"]
+        assert stopped == ["lidar"]
+        assert any("camera" in w and "left as is" in w
+                   for w in app._runtime_warnings)
+
+
+async def test_space_and_apply_all_refuse_an_alternative_with_load_errors(
+        tmp_path):
+    # An alternative that failed validation is never launched (#61): both
+    # `space` and `L` refuse it, and the load error lands in the overlay.
+    path = tmp_path / "system.yaml"
+    path.write_text(
+        "machines: []\n"
+        "nodes:\n"
+        "  - name: cam\n"
+        "    alternatives:\n"
+        "      - id: nocmd\n"
+        "        kind: process\n")
+    fake = FakeDaemonClient()
+    app = SheppyApp(load_manifest(str(path)), path=str(path), client=fake)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.state.select("cam", "nocmd")
+        await pilot.press("space")
+        await pilot.pause()
+        assert not any(op == "launch" for op, _ in fake.requests)
+        assert any("needs 'command'" in w for w in app._runtime_warnings)
+        assert app.show_errors
+        await pilot.press("L")
+        await pilot.pause()
+        assert not isinstance(app.screen, ConvergeModal)
+        assert not any(op == "launch" for op, _ in fake.requests)
+
+
+async def test_space_and_apply_all_refuse_a_duplicate_node_name(tmp_path):
+    # Two nodes named cam (#231): neither row launches, and `space` on the
+    # second row or `L` warns instead of crashing on the mismatched copy.
+    path = tmp_path / "system.yaml"
+    path.write_text(
+        "machines: []\n"
+        "nodes:\n"
+        "  - name: cam\n"
+        "    alternatives:\n"
+        "      - {id: a, kind: process, command: \"true\"}\n"
+        "  - name: cam\n"
+        "    alternatives:\n"
+        "      - {id: b, kind: process, command: \"true\"}\n")
+    fake = FakeDaemonClient()
+    app = SheppyApp(load_manifest(str(path)), path=str(path), client=fake)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.state.select("cam", "a")
+        await pilot.press("down", "space")
+        await pilot.pause()
+        assert not any(op == "launch" for op, _ in fake.requests)
+        dup = "'cam': not launched, duplicate node name 'cam'"
+        assert dup in app._runtime_warnings
+        app._runtime_warnings.clear()
+        await pilot.press("L")
+        await pilot.pause()
+        assert not isinstance(app.screen, ConvergeModal)
+        assert not any(op == "launch" for op, _ in fake.requests)
+        assert dup in app._runtime_warnings
 
 
 async def test_converge_all_survives_status_error_reply():
@@ -172,6 +311,22 @@ async def test_snapshot_copies_running_set_and_skips_orphans():
         assert app.state.is_dirty is True
         assert "mock_camera" in str(app.query_one("#node-0 .col-alt").content)
         assert any("old_recorder" in w for w in app._runtime_warnings)
+
+
+async def test_snapshot_keeps_the_loaded_profiles_description():
+    # #115: `!` kept the active profile name but re-applied with the
+    # default description, so the next `s` rewrote the file without it.
+    fake = FakeDaemonClient({"camera": payload("camera", "running",
+                                               alt="mock_camera")})
+    app = make_app(fake)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.state.apply({}, {}, "described", description="keep me")
+        await pilot.press("!")
+        await pilot.pause()
+        assert app.state.active_profile_name == "described"
+        assert app.state.description == "keep me"
+        assert app.state.to_profile("described").description == "keep me"
 
 
 async def test_converge_all_runs_actions_in_parallel():

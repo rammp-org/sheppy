@@ -1,7 +1,13 @@
 import os
+import pytest
 from sheppy.manifest import Manifest, Node, Alternative, LoadResult
 from sheppy.profiles import Profile, ProfileStore
 from sheppy.tui.app import SheppyApp
+from sheppy.tui.profile_modals import ConfirmModal
+from sheppy.tui.widgets.detail_tabs import ParamRow
+from textual import events
+from textual.widgets import Input
+from tests.tui.widgets._themed import plain
 
 
 def _result():
@@ -77,6 +83,32 @@ async def test_load_applies_profile(tmp_path):
         assert "mock" in str(app.query_one("#node-0 .col-alt").content)
 
 
+async def test_load_over_unsaved_changes_asks_first(tmp_path):
+    # #234: loading replaced unsaved selections and param edits silently.
+    ProfileStore(str(tmp_path)).save(
+        Profile(name="real", selections={"camera": "real"}))
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)           # camera/mock, dirty
+        await pilot.press("l")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmModal)
+        await pilot.press("n")                        # keep the edits
+        await pilot.pause()
+        assert app.state.selected("camera") == "mock"
+        assert app.state.is_dirty
+        await pilot.press("l")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("y")                        # discard them
+        await pilot.pause()
+        assert app.state.selected("camera") == "real"
+        assert not app.state.is_dirty
+
+
 async def test_delete_removes_file(tmp_path):
     ProfileStore(str(tmp_path)).save(Profile(name="gone", selections={}))
     app = SheppyApp(_result(), profiles_dir=str(tmp_path))
@@ -112,37 +144,71 @@ async def test_load_modal_escape_does_not_steal_focus(tmp_path):
         assert app.query_one("#alternatives").has_focus is True
 
 
-async def test_param_editor_records_override(tmp_path):
+def _field(app, param):
+    return next(r for r in app.query(ParamRow)
+                if r.param == param).query_one(Input)
+
+
+async def _select_first_alt(app, pilot):
+    app.query_one("#nodes").index = 0
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+    app.query_one("#alternatives").index = 0
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause(0.2)     # param rows wait for the cursor to rest (#261)
+
+
+async def test_p_focuses_the_first_param_field_on_detail(tmp_path):
     app = SheppyApp(_result(), profiles_dir=str(tmp_path))
     async with app.run_test() as pilot:
-        # select camera/mock (which declares fps: 15)
-        app.query_one("#nodes").index = 0
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        app.query_one("#alternatives").index = 0
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        # return focus to the node list, then open the param editor on camera
-        await pilot.press("escape")
-        await pilot.pause()
+        await _select_first_alt(app, pilot)           # camera/mock
+        await pilot.press("down", "3")                # highlight real; PROCESS
         await pilot.press("p")
         await pilot.pause()
-        # the fps field is pre-filled "15"; clear it and type 30.
-        # Fields are id'd by index ("param-0"), not by param name, so dotted
-        # ROS names never produce an invalid Textual id.
-        # NOTE: App.query_one is pinned to the screen composed at startup
-        # (Textual 8.2.7's App._compose_screen is set once in _on_compose and
-        # never updated), so it cannot see widgets on a screen pushed later via
-        # push_screen. Query through app.screen (the live top-of-stack screen)
-        # to reach the modal's fields instead.
-        field = app.screen.query_one("#param-0")
-        field.value = "30"
+        assert app.query_one("#detailtabs").active == "tab-detail"
+        assert app.focused is _field(app, "fps")
+
+
+async def test_esc_in_a_param_field_puts_its_value_back(tmp_path):
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
         await pilot.pause()
+        await pilot.press("9", "9", "escape")
+        await pilot.pause()
+        assert _field(app, "fps").value == "15"
+        assert app.state.effective_params("camera") == {"fps": 15}
+        assert app.query_one("#alternatives").has_focus
+
+
+async def test_a_param_that_is_not_yaml_is_rejected_inline(tmp_path):
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        field = _field(app, "fps")
+        field.value = "[1, 2"
         await pilot.press("enter")
         await pilot.pause()
-        assert app.state.effective_params("camera") == {"fps": 30}
+        assert "not valid YAML" in plain(app.query_one(".param-note"))
+        assert field.value == "[1, 2" and app.focused is field
+        assert app.state.effective_params("camera") == {"fps": 15}
+
+
+async def test_params_of_an_alternative_not_selected_are_read_only(tmp_path):
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)           # camera/mock
+        await pilot.press("down", "enter", "up")      # select real, see mock
+        await pilot.pause()
+        assert not app.query(ParamRow)
+        # laid out as the fields are, in the grid's colours (#199)
+        assert "machine     —\nparams\n  fps  15" in plain(
+            app.query_one("#detail"))
 
 
 def _dotted_result():
@@ -155,31 +221,41 @@ def _dotted_result():
     return LoadResult(manifest, [])
 
 
-async def test_param_editor_handles_non_identifier_param_names(tmp_path):
-    # A dotted ROS param name must not be used verbatim as a widget id (Textual
-    # rejects non-identifier ids). The modal must still round-trip the real name.
+async def test_param_fields_handle_non_identifier_param_names(tmp_path):
     app = SheppyApp(_dotted_result(), profiles_dir=str(tmp_path))
     async with app.run_test() as pilot:
-        app.query_one("#nodes").index = 0
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")                        # must not crash
         await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        app.query_one("#alternatives").index = 0
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        await pilot.press("escape")
-        await pilot.pause()
-        await pilot.press("p")            # must not crash (no BadIdentifier)
-        await pilot.pause()
-        # Fields are id'd by index, not by the dotted name.
-        field = app.screen.query_one("#param-0")
-        field.value = "best_effort"
-        await pilot.pause()
+        app.focused.value = "best_effort"
         await pilot.press("enter")
         await pilot.pause()
         assert (app.state.effective_params("camera")["qos.reliability"]
                 == "best_effort")
+
+
+async def test_many_param_fields_stay_reachable(tmp_path):
+    # #113: 20 params put the last field below a 30-row terminal.
+    params = {f"p{i}": i for i in range(20)}
+    app = SheppyApp(LoadResult(Manifest(machines=[], nodes=[
+        Node(name="camera", alternatives=[
+            Alternative(id="mock", kind="process", command="true",
+                        params=params)])]), []),
+        profiles_dir=str(tmp_path))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        for _ in range(19):
+            await pilot.press("tab")
+        await pilot.pause()
+        last = _field(app, "p19")
+        assert app.focused is last
+        assert app.screen.region.contains_region(last.region)
+        last.value = "99"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.state.effective_params("camera")["p19"] == 99
 
 
 async def test_reload_preserves_description_across_resave(tmp_path):
@@ -224,3 +300,183 @@ async def test_typing_q_in_a_name_does_not_quit(tmp_path):
         await pilot.pause()
         assert app.is_running
         assert app.screen.query_one("#name").value == "q"
+
+
+def _unwritable(tmp_path):
+    # An installed package share or another user's checkout: the profiles
+    # directory can't be created, and existing files can't be removed.
+    root = tmp_path / "ro"
+    root.mkdir()
+    root.chmod(0o500)
+    return root
+
+
+async def _select_mock(pilot, app):
+    app.query_one("#nodes").index = 0
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+    app.query_one("#alternatives").index = 0
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+async def test_save_new_name_in_unwritable_dir_warns(tmp_path):
+    # #110: the manifest lives somewhere read-only; `s` must warn, not crash.
+    root = _unwritable(tmp_path)
+    app = SheppyApp(_result(), profiles_dir=str(root / "profiles"))
+    try:
+        async with app.run_test() as pilot:
+            await _select_mock(pilot, app)
+            await pilot.press("s")
+            await pilot.pause()
+            for ch in "desk":
+                await pilot.press(ch)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.is_running
+            assert any(w.startswith("could not save profile 'desk':")
+                       for w in app._runtime_warnings)
+            assert app.state.active_profile_name is None
+    finally:
+        root.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+async def test_resave_active_profile_in_unwritable_dir_warns(tmp_path):
+    root = _unwritable(tmp_path)
+    app = SheppyApp(_result(), profiles_dir=str(root / "profiles"))
+    app.state.mark_saved("desk")            # as if loaded earlier
+    try:
+        async with app.run_test() as pilot:
+            await pilot.press("s")
+            await pilot.pause()
+            assert app.is_running
+            assert any(w.startswith("could not save profile 'desk':")
+                       for w in app._runtime_warnings)
+    finally:
+        root.chmod(0o700)
+
+
+
+async def test_load_surfaces_nonfatal_profile_errors(tmp_path):
+    # A discarded section is a warning in the overlay, not silence (#102).
+    (tmp_path / "sloppy.yaml").write_text(
+        "selections: {camera: mock}\noverrides: [1, 2]\n")
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await pilot.press("l")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.state.selected("camera") == "mock"
+        assert any("'overrides' is not a mapping" in w
+                   for w in app._runtime_warnings)
+
+
+async def test_enter_on_an_untouched_param_field_records_nothing(tmp_path):
+    # #70: Enter without edits must not turn the string "30" into int 30 or
+    # "007" into 7; an edited field becomes exactly one override.
+    params = {"rate": "30", "name": "007", "gain": 1.5}
+    result = LoadResult(Manifest(machines=[], nodes=[
+        Node(name="camera", alternatives=[
+            Alternative(id="mock", kind="process", command="true",
+                        params=params)])]), [])
+    app = SheppyApp(result, profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        await pilot.press("enter")            # apply without editing
+        await pilot.pause()
+        assert app.state.effective_params("camera") == params
+        assert "camera" not in app.state._overrides
+        await pilot.press("tab")              # on to "name"
+        app.focused.value = "'008'"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert (app.state.effective_params("camera")
+                == {**params, "name": "008"})
+
+
+async def test_typing_a_long_param_keeps_the_cursor_on_screen(tmp_path):
+    app = SheppyApp(LoadResult(Manifest(machines=[], nodes=[
+        Node(name="camera", alternatives=[
+            Alternative(id="mock", kind="process", command="true",
+                        params={"calibration_file": "/opt/robot/config/"
+                                "cameras/realsense_d435.yaml"})])]), []),
+        profiles_dir=str(tmp_path))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p", "end", *"_v2_backup")
+        await pilot.pause()
+        x, y = app.focused.cursor_screen_offset
+        assert app.screen.region.contains(x, y)
+        assert x <= app.focused.region.right      # the field scrolls
+
+
+async def test_typed_param_is_kept_when_the_terminal_loses_focus(tmp_path):
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p", "9", "9")
+        app.post_message(events.AppBlur())        # e.g. alt-tab away
+        await pilot.pause()
+        assert _field(app, "fps").value == "99"
+
+
+async def test_enter_on_the_shown_value_clears_a_parse_error(tmp_path):
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        field = _field(app, "fps")
+        field.value = "[1"
+        await pilot.press("enter")
+        field.value = "15"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert plain(app.query_one(".param-note")) == ""
+
+
+async def test_param_field_accepts_terminal_paste(tmp_path):
+    # The terminal's paste (Ctrl+Shift+V, Cmd+V) arrives as a Paste event (#202).
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        app.post_message(events.Paste("30"))
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.state.effective_params("camera") == {"fps": 30}
+
+
+async def test_param_field_ctrl_v_without_clipboard_keeps_value(tmp_path):
+    # Most terminals send Ctrl+V as a key; with nothing copied inside sheppy
+    # it must not replace the selected value with nothing (#202).
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert _field(app, "fps").value == "15"
+        assert any("Ctrl+Shift+V" in n.message for n in app._notifications)
+
+
+async def test_param_field_ctrl_v_pastes_text_copied_in_sheppy(tmp_path):
+    app = SheppyApp(_result(), profiles_dir=str(tmp_path))
+    async with app.run_test() as pilot:
+        await _select_first_alt(app, pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        app.copy_to_clipboard("30")
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert _field(app, "fps").value == "30"

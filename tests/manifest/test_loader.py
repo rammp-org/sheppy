@@ -1,4 +1,7 @@
 import textwrap
+
+import pytest
+
 from sheppy.manifest import parse_manifest, load_manifest, LoadResult
 
 
@@ -46,20 +49,48 @@ def test_unknown_machine_reference():
 
 
 def test_duplicate_node_name():
+    # Filed at every copy, so the first one (the one node() returns) is
+    # refused too rather than launched as a guess (#231).
     data = _valid_data()
     data["nodes"].append({"name": "camera", "alternatives": [
         {"id": "x", "kind": "process", "command": "true"}]})
     result = parse_manifest(data)
-    assert any("camera" in e.message and "duplicate" in e.message.lower()
-               for e in result.errors)
+    assert {e.location for e in result.errors
+            if e.message == "duplicate node name 'camera'"} == {
+        "nodes[0]", "nodes[2]"}
+    first = result.manifest.node("camera")
+    assert result.errors_for(first, first.alternatives[0])
+    sim = result.manifest.node("sim_gui")
+    assert result.errors_for(sim, sim.alternatives[0]) == []
 
 
 def test_duplicate_alternative_id():
     data = _valid_data()
     data["nodes"][0]["alternatives"][1]["id"] = "realsense"
     result = parse_manifest(data)
-    assert any("realsense" in e.message and "duplicate" in e.message.lower()
-               for e in result.errors)
+    assert {e.location for e in result.errors
+            if e.message == "duplicate alternative id 'realsense'"} == {
+        "nodes[0].alternatives[0]", "nodes[0].alternatives[1]"}
+    camera = result.manifest.node("camera")
+    assert all(result.errors_for(camera, a) for a in camera.alternatives)
+
+
+def test_duplicate_machine_name():
+    # Which machine's ros_setup an alternative means is a guess, so the
+    # alternatives that reference it are refused (#231).
+    data = _valid_data()
+    data["machines"].append({"name": "robot", "host": "10.0.0.21", "user": "r",
+                             "ros_setup": "/other/setup.bash"})
+    result = parse_manifest(data)
+    assert {e.location for e in result.errors
+            if e.message == "duplicate machine name 'robot'"} == {
+        "machines[0]", "machines[1]"}
+    camera = result.manifest.node("camera")
+    realsense, mock = camera.alternatives
+    assert [e.message for e in result.errors_for(camera, realsense)] == [
+        "alternative 'realsense' references machine 'robot', "
+        "which is defined more than once"]
+    assert result.errors_for(camera, mock) == []
 
 
 def test_bad_kind():
@@ -75,6 +106,36 @@ def test_missing_kind_fields():
     del data["nodes"][0]["alternatives"][1]["executable"]
     result = parse_manifest(data)
     assert any("executable" in e.message for e in result.errors)
+
+
+def test_errors_for_maps_locations_to_the_alternative():
+    data = _valid_data()
+    del data["nodes"][0]["alternatives"][1]["executable"]
+    result = parse_manifest(data)
+    camera = result.manifest.node("camera")
+    good, bad = camera.alternatives
+    assert result.errors_for(camera, good) == []
+    assert [e.message for e in result.errors_for(camera, bad)] == [
+        "alternative 'mock_camera': executable alternative needs 'executable'"]
+    sim = result.manifest.node("sim_gui")
+    assert result.errors_for(sim, sim.alternatives[0]) == []
+
+
+def test_errors_for_includes_node_level_errors():
+    # A bad node name or select blocks every alternative of that node (#170).
+    data = _valid_data()
+    data["nodes"][0]["name"] = "camera 1"
+    data["nodes"][0]["select"] = "multi"
+    del data["nodes"][0]["alternatives"][1]["executable"]
+    result = parse_manifest(data)
+    camera = result.manifest.node("camera 1")
+    good, bad = camera.alternatives
+    node_errs = {"nodes[0].name", "nodes[0]"}
+    assert {e.location for e in result.errors_for(camera, good)} == node_errs
+    assert {e.location for e in result.errors_for(camera, bad)} == (
+        node_errs | {"nodes[0].alternatives[1]"})
+    sim = result.manifest.node("sim_gui")
+    assert result.errors_for(sim, sim.alternatives[0]) == []
 
 
 def test_bad_select_value():
@@ -103,6 +164,30 @@ def test_load_bad_yaml(tmp_path):
     result = load_manifest(str(p))
     assert result.manifest is None
     assert len(result.errors) == 1
+
+
+def test_load_directory_is_an_error_not_a_traceback(tmp_path):
+    result = load_manifest(str(tmp_path))
+    assert result.manifest is None
+    assert len(result.errors) == 1
+    assert result.errors[0].location == "<file>"
+    assert "cannot read manifest" in result.errors[0].message
+
+
+def test_load_unreadable_file_is_an_error_not_a_traceback(tmp_path):
+    import os
+    import pytest
+    if os.geteuid() == 0:
+        pytest.skip("root can read anything")
+    p = tmp_path / "system.yaml"
+    p.write_text("nodes: []\n")
+    p.chmod(0)
+    try:
+        result = load_manifest(str(p))
+    finally:
+        p.chmod(0o600)
+    assert result.manifest is None
+    assert "cannot read manifest" in result.errors[0].message
 
 
 def test_load_valid_file(tmp_path):
@@ -183,7 +268,15 @@ def test_config_bag_captures_kind_specific_fields():
     data["nodes"][0]["alternatives"][0]["some_custom_field"] = {"a": 1}
     result = parse_manifest(data)
     alt = result.manifest.node("camera").alternatives[0]
-    assert alt.config["some_custom_field"] == {"a": 1}
+    assert alt.raw["some_custom_field"] == {"a": 1}
+
+
+def test_alternative_config_is_a_deprecated_alias_for_raw():
+    data = _valid_data()
+    result = parse_manifest(data)
+    alt = result.manifest.node("camera").alternatives[0]
+    with pytest.warns(DeprecationWarning):
+        assert alt.config is alt.raw
 
 
 def test_unknown_kind_lists_known_kinds():
@@ -246,3 +339,61 @@ def test_malformed_docker_container_bad_environment_does_not_crash():
 def test_malformed_docker_container_bad_volumes_does_not_crash():
     result = parse_manifest(_docker_data({"image": "x", "volumes": 5}))
     assert result.errors
+
+
+def test_node_name_must_be_a_safe_identifier():
+    # Names become docker container names and scratch-dir paths (#66).
+    for bad in ("camera 1", "../escape", "-lead", 123, "a/b"):
+        data = _valid_data()
+        data["nodes"][0]["name"] = bad
+        result = parse_manifest(data)
+        assert any(e.location == "nodes[0].name" for e in result.errors), bad
+        assert result.manifest is not None
+    for good in ("camera", "cam-1", "tf_broadcaster", "v1.2", "0"):
+        data = _valid_data()
+        data["nodes"][0]["name"] = good
+        assert parse_manifest(data).ok, good
+
+
+def test_alternative_id_must_be_a_safe_identifier():
+    for bad in ("real sense", "../x", 7):
+        data = _valid_data()
+        data["nodes"][0]["alternatives"][0]["id"] = bad
+        result = parse_manifest(data)
+        assert any(e.location == "nodes[0].alternatives[0].id"
+                   for e in result.errors), bad
+
+
+def test_params_not_a_mapping_is_a_located_error():
+    # params: "foo" used to load clean and then crash `sheppy up` and the
+    # TUI in effective_params (#65).
+    for bad in ("foo", ["a", "b"], 5):
+        data = _valid_data()
+        data["nodes"][0]["alternatives"][0]["params"] = bad
+        result = parse_manifest(data)
+        assert any(e.location == "nodes[0].alternatives[0].params"
+                   and "mapping" in e.message for e in result.errors), bad
+        # still browsable, with the bad value dropped
+        assert result.manifest.node("camera").alternatives[0].params == {}
+
+
+def test_publishes_and_subscribes_must_be_lists():
+    data = _valid_data()
+    data["nodes"][0]["alternatives"][0]["publishes"] = "/camera/image"
+    data["nodes"][0]["alternatives"][0]["subscribes"] = {"a": 1}
+    result = parse_manifest(data)
+    locs = {e.location for e in result.errors}
+    assert "nodes[0].alternatives[0].publishes" in locs
+    assert "nodes[0].alternatives[0].subscribes" in locs
+    alt = result.manifest.node("camera").alternatives[0]
+    assert alt.publishes == [] and alt.subscribes == []
+
+
+def test_publishes_elements_must_be_strings():
+    # The TUI's detail tab joins these, which raises on a non-str element.
+    data = _valid_data()
+    data["nodes"][0]["alternatives"][0]["publishes"] = [{"topic": "/x"}, 5]
+    result = parse_manifest(data)
+    assert any(e.location == "nodes[0].alternatives[0].publishes"
+               and "string" in e.message for e in result.errors)
+    assert result.manifest.node("camera").alternatives[0].publishes == []

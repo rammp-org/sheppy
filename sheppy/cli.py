@@ -3,11 +3,13 @@ logs/restart/daemon) are headless and never import textual."""
 import argparse
 import asyncio
 import os
+import shlex
 import sys
 import time
 
 COMMANDS = {"up", "down", "status", "logs", "restart", "woof", "daemon"}
 VERSION_FLAGS = {"--version", "-V"}
+HELP_FLAGS = {"--help", "-h"}
 
 DEFAULT_MANIFEST = "sheppy-manifest.yaml"
 
@@ -36,6 +38,12 @@ def _error(msg: str) -> None:
     print(_style(msg, "red", sys.stderr), file=sys.stderr)
 
 
+def _warn_stale_daemon(client) -> None:
+    msg = client.version_mismatch()
+    if msg:
+        print(f"sheppy: {msg}", file=sys.stderr)
+
+
 # ---- TUI path (unchanged behavior) ----------------------------------------
 def build_app(argv: list[str]):
     from sheppy.manifest import load_manifest
@@ -53,6 +61,9 @@ def main(argv: "list[str] | None" = None) -> int:
         from sheppy import __version__
         print(f"sheppy {__version__}")
         return 0
+    if argv and argv[0] in HELP_FLAGS:    # else it's taken as a manifest (#76)
+        _build_parser().print_help()
+        return 0
     if argv and argv[0] in COMMANDS:
         return _run_verb(argv)
     app = build_app(argv)
@@ -65,17 +76,41 @@ def main(argv: "list[str] | None" = None) -> int:
 
 
 # ---- headless verbs --------------------------------------------------------
+def _positive_int(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer: {text!r}")
+    return n
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="sheppy")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p = argparse.ArgumentParser(
+        prog="sheppy",
+        usage="sheppy [MANIFEST]\n       sheppy <verb> [...]\n       sheppy --version\n       sheppy --help",
+        description="With a manifest path (or nothing) sheppy opens the TUI; "
+                    f"MANIFEST defaults to ./{DEFAULT_MANIFEST}. With a verb "
+                    "it runs headless.")
+    sub = p.add_subparsers(dest="cmd", required=True, prog="sheppy")
     up = sub.add_parser("up", help="converge to a profile")
     up.add_argument("profile")
     up.add_argument("--manifest", default=DEFAULT_MANIFEST)
     sub.add_parser("down", help="stop everything, then stop sheppyd")
-    sub.add_parser("status", help="one line per supervised node")
+    stp = sub.add_parser("status", help="one line per supervised node, or "
+                                        "one node's alternative, params "
+                                        "and start command")
+    stp.add_argument("node", nargs="?")
     lg = sub.add_parser("logs", help="tail a node's output")
     lg.add_argument("node")
-    lg.add_argument("-n", type=int, default=50)
+    how = lg.add_mutually_exclusive_group()
+    how.add_argument("-n", type=_positive_int, default=50,
+                     help="print the last N lines (default 50) from sheppyd")
+    how.add_argument("--all", action="store_true",
+                     help="print the node's latest run file from the start, "
+                          "read from disk (no sheppyd needed); not "
+                          "allowed with -n")
     rs = sub.add_parser("restart", help="restart a node")
     rs.add_argument("node")
     dm = sub.add_parser("daemon", help="daemon lifecycle")
@@ -87,17 +122,35 @@ def _run_verb(argv: list[str]) -> int:
     if argv[0] == "woof":                # restart's old name (#21)
         argv = ["restart", *argv[1:]]
     args = _build_parser().parse_args(argv)
-    return asyncio.run(_dispatch(args))
+    from sheppy.daemon.client import DaemonError
+    try:
+        return asyncio.run(_dispatch(args))
+    except DaemonError as e:            # sheppyd died mid-command (#99)
+        _error(f"sheppy: sheppyd: {e}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 async def _dispatch(args) -> int:
     if args.cmd == "up":
         return await _up(args)
+    if args.cmd == "logs" and args.all:
+        return _print_run_file(args.node)
     from sheppy.daemon.client import DaemonClient
     client = DaemonClient()
-    if not await client.connect(spawn=False):
+    # sheppyd left nodes running when it stopped (#227): start it to
+    # re-adopt them, or `down` would stop nothing and `restart` fail (#250)
+    spawn = args.cmd in ("down", "restart") and _left_running()
+    if not await client.connect(spawn=spawn):
+        if spawn:
+            _error("could not start sheppyd; the nodes it left running "
+                   "are still running")
+            return 1
         print(f"sheppyd: {_style('not running', 'dim')}")
-        return 0 if args.cmd in ("down", "status", "daemon") else 1
+        return 0 if args.cmd in ("down", "daemon") or (
+            args.cmd == "status" and args.node is None) else 1
+    _warn_stale_daemon(client)
     try:
         if args.cmd == "down":
             nodes = (await client.request("status"))["nodes"]
@@ -109,7 +162,17 @@ async def _dispatch(args) -> int:
             print("sheppyd stopped")
             return 0
         if args.cmd == "status":
-            _print_status((await client.request("status"))["nodes"])
+            nodes = (await client.request("status"))["nodes"]
+            if args.node is None:
+                _print_status(nodes)
+                return 0
+            if args.node not in nodes:
+                _error(f"{args.node}: not supervised")
+                return 1
+            spec = nodes[args.node]["spec"]
+            _print_status_line(args.node, nodes[args.node])
+            _print_spec(spec)
+            _print_field("start", shlex.join(spec["descriptor"]["start"]))
             return 0
         if args.cmd == "logs":
             reply = await client.request("logs", node=args.node, n=args.n)
@@ -125,6 +188,14 @@ async def _dispatch(args) -> int:
                 _error(reply["error"])
                 return 1
             print(f"{_style('restarted', 'yellow')} {args.node}")
+            # restart reruns the spec recorded at launch (#34); say which,
+            # and whether `up` would launch something else now (#219)
+            payload = (await client.request("status"))["nodes"][args.node]
+            _print_spec(payload["spec"])
+            drift = _restart_drift(args.node, payload)
+            if drift:
+                _warn(f"{args.node}: restarted with the params it was "
+                      f"launched with, but {drift}")
             return 0
         # daemon status|stop
         if args.action == "status":
@@ -139,66 +210,194 @@ async def _dispatch(args) -> int:
         await client.close()
 
 
+def _print_run_file(node: str) -> int:
+    """`logs --all`: copy the node's latest run file to stdout. Read on the
+    client, so it works without sheppyd and for nodes it no longer
+    supervises (#253)."""
+    import shutil
+    from sheppy.daemon.config import load_config
+    from sheppy.daemon.logs import run_files
+    from sheppy.manifest.loader import _NAME
+    node_dir = os.path.join(load_config()[0].log_dir, node)
+    # a name no manifest allows (`..`, a path) must not reach outside log_dir
+    runs = run_files(node_dir) if _NAME.fullmatch(node) else []
+    if not runs:
+        _error(f"{node}: no run files in {node_dir}")
+        return 1
+    try:
+        with open(runs[-1], "rb") as f:
+            shutil.copyfileobj(f, sys.stdout.buffer)   # streamed, not loaded
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:             # `sheppy logs x --all | head`
+        # Point stdout at /dev/null so the exit-time flush doesn't raise again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return 0
+
+
+def _left_running() -> bool:
+    """Whether sheppyd's state file records nodes, which the next daemon
+    re-adopts if they are still alive."""
+    import json
+    from sheppy.daemon.config import sheppy_home, state_path
+    try:
+        with open(state_path(sheppy_home())) as f:
+            return bool(json.load(f).get("nodes"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _print_status(nodes: dict) -> None:
     if not nodes:
         print("(nothing supervised)")
         return
     for node, p in sorted(nodes.items()):
-        extra = ""
-        if p["state"] == "crashed" and p["exit_code"] is not None:
-            extra = " " + _style(f"exit={p['exit_code']}", "red")
-        elif p["started_at"] and p["state"] == "running":
-            extra = " " + _style(
-                f"up {int(time.time() - p['started_at'])}s", "dim")
-        # pad before styling so the escape codes don't skew the columns
-        name = _style(f"{node:<20}", "bold")
-        state = _style(f"{p['state']:<10}", _STATE_STYLE.get(p["state"]))
-        pid = _style(f"pid={p['pid']}", "dim")
-        print(f"{name} {state} {p['spec']['alt_id']:<14} {pid}{extra}")
+        _print_status_line(node, p)
+
+
+def _print_status_line(node: str, p: dict) -> None:
+    extra = ""
+    if p["state"] == "crashed" and p["exit_code"] is not None:
+        extra = " " + _style(f"exit={p['exit_code']}", "red")
+    elif p["started_at"] and p["state"] == "running":
+        extra = " " + _style(
+            f"up {int(time.time() - p['started_at'])}s", "dim")
+    # pad before styling so the escape codes don't skew the columns
+    name = _style(f"{node:<20}", "bold")
+    state = _style(f"{p['state']:<10}", _STATE_STYLE.get(p["state"]))
+    pid = _style(f"pid={p['pid']}", "dim")
+    print(f"{name} {state} {p['spec']['alt_id']:<14} {pid}{extra}")
+
+
+def _print_spec(spec: dict) -> None:
+    from sheppy.launch.resolve import fmt
+    _print_field("alternative", spec["alt_id"])
+    rows = [f"{k}: {fmt(v)}" for k, v in spec["params"].items()] or ["—"]
+    for i, text in enumerate(rows):
+        _print_field("params" if i == 0 else "", text)
+
+
+def _print_field(label: str, value: str) -> None:
+    print(f"  {_style(f'{label:<12}', 'dim')} {value}")
+
+
+def _restart_reason(payload: dict, spec) -> str:
+    """Why `up` restarts a running node: its alternative changed, or else
+    its launch command did, plus any params that differ (running →
+    desired)."""
+    from sheppy.launch.resolve import changes
+    running = payload["spec"]
+    if running["alt_id"] != spec.alt_id:
+        return f"alternative {running['alt_id']} → {spec.alt_id}"
+    changed = changes(running["params"], spec.params)
+    return "launch command changed" + (
+        f"; params {'; '.join(changed)}" if changed else "")
+
+
+def _load_profile(manifest_path: str, profile: str):
+    """Load the manifest and apply a profile to it. Returns (load result,
+    ProfileState or None, warnings, errors); the state is None when the
+    manifest or the profile fails to load, and errors say why."""
+    from sheppy.manifest import load_manifest
+    from sheppy.profiles import ProfileState, ProfileStore, reconcile
+    result = load_manifest(manifest_path)
+    warnings = [f"{e.location}: {e.message}" for e in result.errors]
+    if result.manifest is None:
+        return result, None, [], warnings
+    profiles_dir = os.path.join(
+        os.path.dirname(os.path.abspath(manifest_path)), "profiles")
+    loaded = ProfileStore(profiles_dir).load(profile)
+    if loaded.profile is None:
+        return result, None, warnings, [str(e) for e in loaded.errors]
+    # loaded, but with parts dropped (#102)
+    warnings += [str(e) for e in loaded.errors]
+    rec = reconcile(loaded.profile, result.manifest)
+    state = ProfileState(result.manifest)
+    state.apply(rec.selections, rec.overrides, profile)
+    return result, state, warnings + rec.warnings, []
+
+
+def _resolve_selected(result, state, name: str, manifest_path: str):
+    """Resolve the alternative the profile selects for `name` as `up`
+    launches it: (spec, errors, warnings). spec is None when the
+    alternative has manifest errors (#61) or its launcher fails."""
+    from sheppy.launch import resolve
+    alt = state.selected_alt(name)
+    errs = result.errors_for(result.manifest.node(name), alt)
+    if errs:
+        return None, [e.message for e in errs], []
+    spec, warns = resolve(result.manifest, name, alt,
+                          state.effective_params(name),
+                          manifest_dir=os.path.dirname(
+                              os.path.abspath(manifest_path)))
+    return spec, [], warns
+
+
+def _restart_drift(node: str, payload: dict) -> "str | None":
+    """How what `up` would launch now differs from the spec `restart`
+    reran (#219), re-resolved from the manifest and profile `up` recorded
+    in the spec. None when they agree, or when `up` didn't launch it."""
+    origin = payload["spec"].get("origin")
+    if not origin:
+        return None
+    path, profile = origin["manifest"], origin["profile"]
+    up = f"'sheppy up {profile} --manifest {path}'"
+    unchecked = f"couldn't check it against profile {profile}"
+    result, state, _, errors = _load_profile(path, profile)
+    if state is None:
+        return f"{unchecked}: {'; '.join(errors)}"
+    if result.manifest.node(node) is None:
+        return f"it is no longer in {path}"
+    if state.selected_alt(node) is None:
+        return f"profile {profile} no longer selects it; {up} stops it"
+    spec, errs, warns = _resolve_selected(result, state, node, path)
+    if spec is None:
+        return f"{unchecked}: {errs[0] if errs else warns[-1]}"
+    if payload["spec"]["descriptor"] == spec.descriptor.to_wire():
+        return None
+    return (f"profile {profile} now resolves differently "
+            f"({_restart_reason(payload, spec)}); {up} applies it")
 
 
 async def _up(args) -> int:
     from sheppy.daemon.client import DaemonClient
-    from sheppy.launch import diff, resolve
-    from sheppy.manifest import load_manifest
-    from sheppy.profiles import ProfileState, ProfileStore, reconcile
+    from sheppy.launch import diff
 
-    result = load_manifest(args.manifest)
-    if result.manifest is None:
-        for e in result.errors:
-            _error(f"{e.location}: {e.message}")
-        return 1
-    for e in result.errors:
-        _warn(f"{e.location}: {e.message}")
-    profiles_dir = os.path.join(
-        os.path.dirname(os.path.abspath(args.manifest)), "profiles")
-    loaded = ProfileStore(profiles_dir).load(args.profile)
-    if loaded.profile is None:
-        for err in loaded.errors:
-            _error(str(err))
-        return 1
-    rec = reconcile(loaded.profile, result.manifest)
-    for w in rec.warnings:
+    result, state, warnings, errors = _load_profile(args.manifest,
+                                                    args.profile)
+    for w in warnings:
         _warn(w)
-    state = ProfileState(result.manifest)
-    state.apply(rec.selections, rec.overrides, args.profile)
+    for e in errors:
+        _error(e)
+    if state is None:
+        return 1
+    # recorded with each launch, so `restart` can tell when the manifest or
+    # profile has changed since (#219); sheppyd only stores it
+    origin = {"manifest": os.path.abspath(args.manifest),
+              "profile": args.profile}
 
-    desired = {}
+    desired, unresolved = {}, set()
     for node in result.manifest.nodes:
-        alt = state.selected_alt(node.name)
-        if alt is None:
+        if (state.selected_alt(node.name) is None
+                or node.name in unresolved):    # duplicate name (#231)
             continue
-        spec, warns = resolve(result.manifest, node.name, alt,
-                              state.effective_params(node.name),
-                              manifest_dir=os.path.dirname(
-                                  os.path.abspath(args.manifest)))
+        spec, errs, warns = _resolve_selected(result, state, node.name,
+                                              args.manifest)
+        if errs:                            # never launch a half-built alt (#61)
+            for e in errs:
+                _error(f"{node.name}: not launched, {e}")
+            unresolved.add(node.name)
+            continue
         for w in warns:
             _warn(w)
         if spec is None:
+            # Absent from `desired` would read as "stop it" (#98): keep
+            # the node out of the diff entirely so it is left as it is.
+            _error(f"{node.name}: left as is, launcher failed to resolve")
+            unresolved.add(node.name)
             continue
         desired[node.name] = spec
 
-    from sheppy.daemon.config import sheppy_home, socket_path_error
+    from sheppy.daemon.config import load_config, sheppy_home, socket_path_error
     reason = socket_path_error(sheppy_home())
     if reason:                          # the daemon couldn't bind it (#35)
         _error(f"could not start sheppyd: {reason}")
@@ -207,29 +406,56 @@ async def _up(args) -> int:
     if not await client.connect(spawn=True):
         _error("could not start sheppyd")
         return 1
+    _warn_stale_daemon(client)
     try:
         nodes = (await client.request("status"))["nodes"]
         actual = {n: p for n, p in nodes.items()
-                  if result.manifest.node(n) is not None}   # orphans untouched
+                  if result.manifest.node(n) is not None    # orphans untouched
+                  and n not in unresolved}
         actions = diff(desired, actual)
         if not actions:
             print(_style("already converged", "green"))
-            return 0
+            return 1 if unresolved else 0
         for verb, node in actions:
-            print(f"{_style(verb, _ACTION_STYLE.get(verb))} {node}")
+            why = (f" ({_restart_reason(actual[node], desired[node])})"
+                   if verb == "restart" else "")
+            print(f"{_style(verb, _ACTION_STYLE.get(verb))} {node}{why}")
         # start and restart both go through launch: the daemon replaces a
         # live process of the same node with the NEW spec. All actions run
         # at once (#48); diff() never yields two for the same node.
-        await asyncio.gather(*(
+        replies = await asyncio.gather(*(
             client.request("stop", node=node) if verb == "stop"
-            else client.request("launch", spec=desired[node].to_wire())
+            else client.request("launch", spec={**desired[node].to_wire(),
+                                                 "origin": origin})
             for verb, node in actions))
-        return await _wait_stable(client, desired)
+        rejected = False                    # e.g. the command couldn't exec (#97)
+        for (_, node), reply in zip(actions, replies):
+            if not reply["ok"]:
+                _error(f"{node}: {reply['error']}")
+                rejected = True
+        timeout = _settle_timeout(load_config()[0], desired)
+        launched = sum(verb != "stop" for verb, _ in actions)
+        if launched:
+            print(f"waiting for {launched} node(s) to settle "
+                  f"(up to {timeout:.0f}s)…")
+        rc = await _wait_stable(client, desired, timeout)
+        return 1 if (rejected or unresolved) else rc
     finally:
         await client.close()
 
 
-async def _wait_stable(client, desired: dict, timeout: float = 30.0) -> int:
+def _settle_timeout(cfg, desired: dict) -> float:
+    """How long `up` waits for nodes to settle: a restart stops the old
+    process first (stop_grace, then kill_grace) and the new one is
+    `launching` for launch_grace, so it follows the daemon's config rather
+    than a fixed 30 s (#103). A detached descriptor's own grace["launch"]
+    overrides launch_grace in the daemon, so take the largest one in play."""
+    launch = max([cfg.launch_grace] + [
+        (s.descriptor.grace or {}).get("launch", 0) for s in desired.values()])
+    return launch + cfg.stop_grace + cfg.kill_grace + 10
+
+
+async def _wait_stable(client, desired: dict, timeout: float) -> int:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         nodes = (await client.request("status"))["nodes"]
@@ -238,7 +464,15 @@ async def _wait_stable(client, desired: dict, timeout: float = 30.0) -> int:
             for n in sorted(states):
                 style = _STATE_STYLE.get(states[n])
                 print(f"{n}: {_style(str(states[n]), style)}")
-            return 1 if "crashed" in states.values() else 0
+                if states[n] == "crashed":  # its dying words, if any
+                    reply = await client.request("logs", node=n, n=1)
+                    for line in reply.get("lines") or []:
+                        if line.strip():
+                            print(f"  {_style(line, 'dim')}")
+            # Every desired node was started, restarted, or already running,
+            # so anything but `running` (crashed, stopped, absent) is a
+            # failure (#97).
+            return 0 if all(s == "running" for s in states.values()) else 1
         await asyncio.sleep(0.2)
     _error("timed out waiting for nodes to settle")
     return 1

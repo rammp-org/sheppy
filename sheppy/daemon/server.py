@@ -3,12 +3,11 @@ stdlib only. A bad request can never take the daemon down."""
 import asyncio
 import os
 
+import sheppy
 from sheppy.daemon import usage as usage_mod
 from sheppy.daemon.config import Config, socket_path
-from sheppy.daemon.protocol import Decoder, encode
+from sheppy.daemon.protocol import ARGV_FIELDS, Decoder, encode
 from sheppy.daemon.table import ProcessTable
-
-VERSION = "0.1"
 
 
 def _validate_descriptor(node, d) -> "str | None":
@@ -21,6 +20,11 @@ def _validate_descriptor(node, d) -> "str | None":
     start = d.get("start")
     if not isinstance(start, list) or not start:
         return "descriptor needs a non-empty 'start'"
+    for f in ARGV_FIELDS:
+        argv = d.get(f)
+        if argv is not None and not (isinstance(argv, list) and
+                                     all(isinstance(a, str) for a in argv)):
+            return f"descriptor '{f}' must be a list of strings, got {argv!r}"
     if d.get("supervise") == "detached":
         if not d.get("name"):
             return "detached descriptor needs 'name'"
@@ -40,6 +44,7 @@ class Server:
         self._server = None
         self._shutdown = asyncio.Event()
         self._connections: set = set()
+        self._write_locks: dict = {}
         self._inflight = 0
 
     # ---- lifecycle ---------------------------------------------------------
@@ -59,10 +64,12 @@ class Server:
             self._usage_task.cancel()
         if self._server:
             self._server.close()          # stop accepting new connections
-        # Let in-flight requests finish and their replies flush; the bound
-        # covers the longest legitimate op, a full stop escalation.
+        # Let in-flight requests finish and their replies flush, for as long
+        # as a node's full stop escalation can take: SIGINT and stop_grace,
+        # SIGTERM and kill_grace, SIGKILL and kill_grace to reap the group.
+        # A detached unit's stop command has no bound of its own.
         deadline = (asyncio.get_running_loop().time()
-                    + self._cfg.stop_grace + self._cfg.kill_grace + 1.0)
+                    + self._cfg.stop_grace + 2 * self._cfg.kill_grace + 1.0)
         while self._inflight and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.05)
         # Server.wait_closed() (pre-3.13) blocks until every accepted
@@ -76,7 +83,8 @@ class Server:
     async def _client(self, reader, writer) -> None:
         self._connections.add(writer)
         writer.write(encode(
-            {"event": "hello", "sheppyd": VERSION, "protocol": 2}))
+            {"event": "hello", "sheppyd": sheppy.__version__,
+             "protocol": 2}))
         decoder = Decoder()
         # Each request runs as its own task so a slow op (a stop escalating
         # through its grace periods) never holds up the ones behind it
@@ -96,6 +104,7 @@ class Server:
             pass
         finally:
             self._connections.discard(writer)
+            self._write_locks.pop(writer, None)
             self._subscribers.discard(writer)
             self._maybe_stop_usage()
             writer.close()
@@ -121,9 +130,14 @@ class Server:
     async def _reply(self, writer, msg: dict) -> None:
         if writer.is_closing():
             return                        # client left before we finished
+        # Per-request tasks (#48) can reply to one client at the same time;
+        # drain() asserted a single waiter per transport on 3.10 before
+        # 3.10.8 (#95); serializing is cheap and keeps the invariant.
+        lock = self._write_locks.setdefault(writer, asyncio.Lock())
         try:
-            writer.write(encode(msg))
-            await writer.drain()
+            async with lock:
+                writer.write(encode(msg))
+                await writer.drain()
         except (ConnectionResetError, BrokenPipeError):
             pass
 

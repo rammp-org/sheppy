@@ -35,7 +35,7 @@ manifest alternative (kind: "...")
    process), never inside `sheppyd`. It reads the manifest alternative and
    decides *what command to run and how to supervise it*.
 2. **`LaunchDescriptor`** — the answer, as data: an argv tuple for `start`,
-   optionally argv tuples for `watch`/`poll`/`stop`/`logs`/`stats`/`reset`.
+   optionally argv tuples for `watch`/`poll`/`alive`/`stop`/`logs`/`stats`/`reset`.
    It is serialized (`to_wire()`) and sent to `sheppyd` over the local
    socket.
 3. **Daemon engine** — `sheppyd` executes the descriptor's argv tuples. It
@@ -74,14 +74,17 @@ class Launcher(Protocol):
   straight out of the YAML — not yet parsed into typed fields. Return a list
   of human-readable error strings (empty list = valid). These become
   `ValidationError`s attached to the alternative's location in the manifest,
-  so a bad `kind: docker` entry fails at `sheppy up`/manifest-load time, not
+  so a bad `kind: docker` entry is reported when the manifest loads (in the
+  TUI's error overlay, or as a `warning:` from `sheppy up`), and `sheppy up`
+  and the TUI refuse to launch that alternative instead of failing
   mid-launch.
 - **`launch(alt, params, ctx)`** — called at resolve time
   (`sheppy/launch/resolve.py::resolve`), once the manifest is valid. `alt` is
-  the built `Alternative` (has `.id`, `.kind`, `.machine`, and `.config` — the
+  the built `Alternative` (has `.id`, `.kind`, `.machine`, and `.raw` — the
   full raw dict for this alternative, so any custom keys your `kind` needs
-  are always available via `alt.config`, even if they aren't among the
-  built-in typed fields like `.package`/`.executable`/`.command`). `params`
+  are always available via `alt.raw`, even if they aren't among the
+  built-in typed fields like `.package`/`.executable`/`.command`; `.config`
+  is a deprecated alias for `.raw` that is removed in 2.0). `params`
   is the resolved parameter dict for this node. `ctx` is a `LaunchContext`
   (below). Must return a `LaunchDescriptor`.
 - **`summary(alt)`** — a list of `(label, value)` string pairs for the TUI to
@@ -99,9 +102,10 @@ pure, JSON-serializable data, built via one of two classmethods.
 LaunchDescriptor.inherit(start)
 ```
 
-`start` is an argv sequence. The daemon spawns it directly as a
+`start` is an argv sequence of strings; sheppyd refuses a descriptor whose
+argv fields hold anything else. The daemon spawns it directly as a
 `ManagedProcess`: a child in its own new process session, whose lifetime and
-supervision the daemon fully owns via the process group (SIGINT → SIGTERM →
+supervision the daemon fully owns (SIGINT → SIGTERM →
 SIGKILL escalation, `/proc`-based CPU/RSS sampling, crash detection from the
 exit code). Use `inherit` whenever "run this argv as a normal child process"
 is the whole story — this is what `process`, `executable`, and
@@ -112,8 +116,8 @@ is the whole story — this is what `process`, `executable`, and
 ```python
 LaunchDescriptor.detached(
     name, start, *,
-    watch=None, poll=None, stop=None, logs=None, stats=None, reset=None,
-    grace=None,
+    watch=None, poll=None, alive=None, stop=None, logs=None, stats=None,
+    reset=None, grace=None,
 )
 ```
 
@@ -126,7 +130,17 @@ runtime-specific behavior.
 - **`name`** (required) — a stable identifier for the unit (e.g. a container
   name), used for re-adoption after a `sheppyd` restart.
 - **`start`** (required) — argv that starts the unit and exits (e.g.
-  `docker run -d ...`). A non-zero exit marks the launch as crashed.
+  `docker run -d ...`). The node shows as *launching* from the moment
+  `start` begins (a `docker run` may pull for minutes) and is recorded in
+  the daemon's state file, so a daemon restart mid-start re-adopts the unit
+  if it has come up; if it has not, the node shows crashed and the next
+  launch's `reset` cleans up whatever the orphaned start produced (see
+  #165). A non-zero exit marks the launch as crashed. Its stderr (and
+  `reset`'s) is written to the node's run log, so a failed start's error
+  shows up in `sheppy logs`. `start` runs in its own process group; a stop
+  of the node while `start` is still running kills that group, runs
+  `reset` (or `stop` if there is no `reset`), and marks the node stopped. A restart does the same and then
+  launches again.
 - **exactly one of `watch` or `poll`** (required) — how the daemon learns
   the unit died:
   - **`watch`** (preferred) — a *blocking* argv that exits when the unit
@@ -136,9 +150,19 @@ runtime-specific behavior.
   - **`poll`** — an argv run repeatedly on an interval (default 1s, see
     `grace["poll"]` below) whose exit code indicates liveness (0 = still
     alive). Use this only when your runtime has no blocking-wait primitive.
+- **`alive`** (optional, used with `watch`) — a one-shot argv that exits 0
+  while the unit is running (the docker launcher runs
+  `docker top <name>`). When `watch` exits and no stop
+  was requested, the daemon runs it once. If it exits 0, the unit was
+  restarted outside sheppy (for example with `docker restart`): the daemon
+  keeps the node running, starts a new run log with a fresh `logs`
+  follower, and runs `watch` again. Otherwise the node is marked crashed.
 - **`stop`** (optional) — argv to gracefully stop the unit (e.g.
   `docker stop --time 10 <name>`). If omitted, the daemon has no direct
-  intervention.
+  intervention. If it exits non-zero, or the unit is still up
+  `stop_grace + kill_grace` seconds later, the daemon stops waiting, reaps
+  its `watch`/`logs` companions and marks the node stopped even though the
+  unit may still be running; the next launch's `reset` is what cleans it up.
 - **`logs`** (optional) — argv that *follows* logs to stdout/stderr (e.g.
   `docker logs -f --tail 300 <name>`); the daemon runs it as a companion
   process feeding the node's log file.
@@ -168,7 +192,11 @@ runtime-specific behavior.
 `descriptor.validate()` enforces: `supervise` is `"inherit"` or `"detached"`;
 `start` is non-empty; and for `detached`, `name` is set and exactly one of
 `watch`/`poll` is given. It's cheap and worth calling from your own tests, as
-the example test does — and the daemon independently re-checks the same
+the example test does. `resolve()` also runs it on whatever `launch()`
+returns: a value that is not a `LaunchDescriptor`, or one that fails
+`validate()`, is reported as a warning (`'<node>': launcher '<kind>'
+returned ...`) and the node is not launched, the same path an exception from
+`launch()` takes. The daemon independently re-checks the same
 rules against the wire dict on every incoming launch request
 (`sheppy/daemon/server.py::_validate_descriptor`), so a malformed descriptor
 is rejected even if a client skipped local validation.
@@ -183,9 +211,15 @@ mediates side effects a launcher may need:
   needs to write (params files, generated configs, ...).
 - **`ctx.write_params_file(params, ros_node_name=None)`** — writes `params`
   as a ROS `params.yaml` (under the key `ros_node_name` or `/**` if omitted)
-  into `scratch_dir()` and returns the path. This is how the built-in
+  into `scratch_dir()` and returns the path. The file is named after a hash
+  of its contents (`params-<hash>.yaml`) and is never rewritten, so
+  different params give a different path and a file a running process uses
+  doesn't change under it. This is how the built-in
   `docker` launcher mounts ROS params into a container:
   `ctx.write_params_file(params, ...)` then bind-mounts the result read-only.
+  `sheppy up` restarts a node only when its descriptor changes, so params
+  must reach the descriptor (argv, or a path such as the one
+  `write_params_file` returns).
 - **`ctx.warn(msg)`** — record a non-fatal warning (e.g. "params are ignored
   for this kind") to surface to the user; collected via `ctx.warnings` and
   returned alongside the resolved `LaunchSpec` by `resolve()`.
@@ -217,17 +251,27 @@ If sheppy was installed with the one-line installer, add your plugin to that
 tool environment instead:
 
 ```bash
-uv tool install --force --with <your-plugin> git+https://github.com/rammp-org/sheppy@main
+uv tool install --force --with <your-plugin> git+https://github.com/rammp-org/sheppy@<ref>
 ```
+
+with `<ref>` the release you run (`sheppy --version`, so `v1.0.0`) or `dev`.
 
 A broken plugin (import error, exception on instantiation) is skipped with a
 warning on stderr — `sheppy: skipping launcher plugin '<name>': <error>` —
 and never breaks discovery of the other launchers
 (`LauncherRegistry.discover`).
 
+Each `kind` can be registered once. If two plugins claim the same kind, the
+first one discovered keeps it and the other is ignored with a warning on
+stderr — `sheppy: ignoring launcher <Class> for kind '<kind>': already
+registered by <Class>`. Entry-point order is undefined, so a plugin cannot
+rely on replacing a built-in kind; pick a new kind name instead.
+
 ## Walk-through: `examples/launchers/echo_launcher.py`
 
 ```python
+import shlex
+
 from sheppy.launch.descriptor import LaunchDescriptor
 
 
@@ -238,11 +282,12 @@ class EchoLauncher:
         return [] if raw_alt.get("message") else ["echo alternative needs 'message'"]
 
     def launch(self, alt, params, ctx):
-        msg = alt.config.get("message", "")
-        return LaunchDescriptor.inherit(("bash", "-c", f"echo {msg!r}; sleep 3600"))
+        # shlex.quote, not repr: manifest text must never become shell syntax.
+        msg = shlex.quote(alt.raw.get("message", ""))
+        return LaunchDescriptor.inherit(("bash", "-c", f"echo {msg}; sleep 3600"))
 
     def summary(self, alt):
-        return [("message", alt.config.get("message", "—"))]
+        return [("message", alt.raw.get("message", "—"))]
 ```
 
 A manifest alternative for this launcher looks like:
@@ -261,10 +306,13 @@ alternatives:
 
 - `validate({"kind": "echo", "message": "hello ..."})` checks the one field
   this `kind` requires and returns `[]` (valid) or an error string.
-- `launch()` reads `alt.config["message"]` — `.config` is the full raw
+- `launch()` reads `alt.raw["message"]` — `.raw` is the full raw
   alternative dict, so custom keys like `message` are always reachable even
   though `Alternative` has no typed `.message` field — and returns an
-  `inherit` descriptor. The `sleep 3600` keeps the process alive after the
+  `inherit` descriptor. The message goes through `shlex.quote` before it is
+  spliced into the `bash -c` string, so a `'` or `$HOME` in the manifest is
+  echoed literally instead of being parsed by the shell; do the same for any
+  manifest text your launcher puts in a command line. The `sleep 3600` keeps the process alive after the
   echo so there's something for `sheppyd` to supervise; a real launcher
   would `exec` a long-running command directly instead.
 - `summary()` gives the TUI a one-line description of this alternative.

@@ -62,7 +62,9 @@ Consequences worth knowing:
 You never have to start `sheppyd` by hand. The first action that needs it —
 pressing `space` on a node in the TUI, or running `sheppy up` — spawns the
 daemon detached and waits for its socket. Browsing and editing profiles never
-spawn a daemon; only an actual launch does.
+spawn a daemon. `sheppy down` and `sheppy restart` spawn one only when the
+last daemon left nodes running, so that it re-adopts them and they can be
+stopped or restarted.
 
 You can also manage it explicitly:
 
@@ -93,7 +95,8 @@ change. When a daemon starts, it reads that file and re-adopts any child whose
 PID is still alive **and** whose `/proc` start-time still matches the recorded
 value (so a recycled PID is never mistaken for the original process). Adopted
 processes can be stopped, restarted, and queried exactly like ones the current
-daemon launched.
+daemon launched. The file carries `"format": 1`; a daemon that finds a format
+it does not know adopts nothing, and the children keep running unsupervised.
 
 One consequence of re-adoption: because the daemon is no longer the parent of
 an adopted child, it cannot read that child's exit code. Adopted processes
@@ -115,15 +118,38 @@ how each one looks.
 
 A node is **launching** until it survives `launch_grace` seconds; a process
 that exits inside that window (for example, a bad package name) is reported as
-**crashed** rather than flickering through *running*.
+**crashed** rather than flickering through *running*. A command that cannot be
+started at all (not found, not executable) is reported as **crashed** too, with
+the reason as the only line in that run's log.
 
 ### Stopping is an escalation
 
 A stop sends `SIGINT` to the child's whole process group (this is what
 `ros2 launch` expects for a clean shutdown), waits `stop_grace` seconds, then
 escalates to `SIGTERM`, waits `kill_grace` seconds, and finally `SIGKILL`.
-Each child leads its own process group, so the entire process tree is
-signalled — not just the direct child.
+Each child starts its own session and leads its own process group, so the
+helpers it starts are signalled too — not just the direct child.
+
+A stop is not finished when the direct child exits; it is finished when the
+child's whole session is empty. If the child dies on `SIGINT` but a helper it
+spawned (a camera pipeline, a serial bridge) ignores the signal and lives on,
+the escalation continues against the session — `SIGTERM`, then `SIGKILL` —
+until nothing in it remains or the grace budget is spent. A stop, restart,
+or relaunch of a running node waits for this.
+
+Some launchers move a child into a process group of its own: `xinit` does
+this for its client, and so does a shell script that turns on job control
+(`set -m`). That child gets no `SIGINT` from sheppy, so the launcher can stop
+it in its own order. If it is still running after `stop_grace`, it gets
+`SIGTERM` and then `SIGKILL` like any other helper. A process that leaves the
+session (`setsid`, or a daemon that calls it) is not tracked or stopped.
+
+A crashed node can leave helpers behind in the same way: the child exits on
+its own, but a helper it spawned is still running. A stop, restart, or
+relaunch of a crashed node first runs the same escalation against whatever
+is left of its session, as long as a helper that was running when the
+node crashed is still alive. Clearing them out does not change the node's
+state: the run is still reported as **crashed**.
 
 ### Crashes are flagged, never auto-restarted
 
@@ -132,6 +158,10 @@ code (or the terminating signal), and leaves it stopped. It does **not**
 restart it. Restarting is an operator decision (`r` in the TUI, or
 `sheppy restart <node>`). Automatic restart-on-crash is intentionally not
 implemented.
+
+A docker container restarted outside sheppy (`docker restart sheppy-<node>`)
+is not a crash: the container is running again under the same name, so
+`sheppyd` keeps the node running and starts a new run log for it.
 
 ## Logs
 
@@ -149,15 +179,22 @@ are kept and older ones are pruned. The daemon also keeps an in-memory
 **ring buffer** of the last `ring_lines` (default 300) lines per node as a
 tail view over the current file — this is what `sheppy logs` and the TUI's
 PROCESS tab display, including a crashed node's last output.
+`sheppy logs <node> --all` skips the ring buffer and prints the node's latest
+run file from disk, so it works without the daemon.
 
-The daemon's own log lives at `~/.sheppy/logs/sheppyd.log`.
+The daemon's own log lives at `~/.sheppy/logs/sheppyd.log`. It also receives
+the daemon's stderr, so if `sheppyd` dies unexpectedly (or a background task
+raises) the traceback is there.
 
 ## Configuration
 
 Optional, at `~/.sheppy/sheppyd.json`. It is a single flat JSON object —
 plain keys, no nesting — read once at startup. Every key is optional; unknown
-keys are ignored with a warning in the daemon log. A missing or malformed file
-falls back to defaults.
+keys, keys whose value has the wrong type (`"stop_grace": "5"`), and values
+out of range (`"ring_lines": 0`) are ignored with a warning in the daemon log
+and the default is used. `ring_lines` and `keep_runs` must be at least 1,
+`usage_interval` above 0, and the graces 0 or more. A missing or malformed
+file falls back to defaults. `log_dir` expands a leading `~`.
 
 ```json
 {
@@ -187,11 +224,21 @@ falls back to defaults.
 
 Everything `sheppyd` owns lives under `~/.sheppy` by default. Set the
 `SHEPPY_HOME` environment variable to relocate it (this is also how the test
-suite isolates daemons). The unix socket is placed in `$XDG_RUNTIME_DIR/sheppy/`
-when that is available and `SHEPPY_HOME` is unset; otherwise it sits directly
-under the home directory. The socket is created mode `0600` and its directory
+suite isolates daemons). The unix socket, `sheppyd.sock`, sits directly under
+the home directory next to the lock, so every client finds the same daemon
+whatever its environment. The socket is created mode `0600` and its directory
 `0700`. A unix socket path can be at most 107 bytes, so a deeply nested
 `SHEPPY_HOME` stops `sheppyd` from starting; it prints the reason and exits.
+
+```
+~/.sheppy/
+  sheppyd.json         optional config (see Configuration above)
+  sheppyd.sock         the socket clients connect to
+  sheppyd.lock         the single-instance lock
+  sheppyd.state.json   what the daemon supervises, read back for re-adoption
+  logs/                per-node run logs and sheppyd.log (or log_dir, if set)
+  scratch/<node>/      files launchers write for a node, such as docker params files
+```
 
 ## Launch resolution
 
@@ -229,8 +276,14 @@ Clients talk to `sheppyd` over the unix socket using newline-delimited JSON
 `nc -U <socket>`. On connect the daemon sends a hello:
 
 ```json
-{"event": "hello", "sheppyd": "0.1", "protocol": 1}
+{"event": "hello", "sheppyd": "1.0.0", "protocol": 2}
 ```
+
+`sheppyd` is the installed package version, `protocol` the wire format
+number. The CLI and TUI compare `sheppyd` with their own version and warn
+when they differ, which happens after an upgrade while the old daemon is
+still running; `sheppy daemon stop` ends it, and the next command starts
+one on the new code.
 
 Requests carry an `id`; the matching reply echoes it and carries `ok`:
 
@@ -248,7 +301,7 @@ A `spec` without a `descriptor` is rejected. The request above is the
 | `stop` | begin the stop escalation for a node |
 | `restart` | stop, then relaunch the same spec |
 | `status` | return the full table: per node `{state, pid, exit_code, started_at, usage, spec}` |
-| `logs` | return the last `n` ring-buffer lines for a node |
+| `logs` | return the last `n` ring-buffer lines for a node; `n` must be at least 1 (0 or less returns none) |
 | `subscribe` | receive pushed `status` events for every state change and usage tick until the connection closes |
 | `shutdown` | daemon exits; children keep running |
 

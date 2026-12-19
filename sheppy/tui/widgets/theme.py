@@ -1,7 +1,6 @@
 """Atom One Dark palette and Textual theme — the single source of truth
 for Sheppy's colors. Widgets import PALETTE / c() for inline markup and the
 app registers SHEPPY_DARK. Do not hardcode hex colors anywhere else."""
-from textual.markup import escape
 from textual.theme import Theme
 
 PALETTE = {
@@ -25,7 +24,10 @@ def c(key: str, text: str) -> str:
     escaped first so caller-supplied/user data can never be parsed as
     markup (e.g. a node name containing '[/x]' must render literally, not
     raise textual.markup.MarkupError)."""
-    return f"[{PALETTE[key]}]{escape(str(text))}[/]"
+    # Every "[": textual's escape() only escapes tag-like ones, so "[ERROR]"
+    # was read as a style and dropped (#193).
+    text = str(text).replace("[", r"\[")
+    return f"[{PALETTE[key]}]{text}[/]"
 
 
 SHEPPY_DARK = Theme(
@@ -49,6 +51,7 @@ SHEPPY_DARK = Theme(
         "chip-bg": "#2c313a",     # machine chip fill
         "chip-border": "#3b4048", # chip outline / header separators
         "divider": "#14171c",     # thin line between panes
+        "muted": PALETTE["muted"],  # c("muted"); $text-muted is lighter
         # Tame Textual's default list cursor (a bright accent block) into the
         # cockpit's subtle selection look, with readable text.
         "block-cursor-background": "#2f3947",

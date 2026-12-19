@@ -7,6 +7,22 @@ import os
 import time
 from collections import deque
 
+_TAIL_WINDOW = 64 * 1024      # bytes of a run file ever read at once
+
+
+def _after_first_newline(data: bytes) -> bytes:
+    """A window opened mid-line starts with a fragment: drop through the
+    first newline (a window with none is all fragment)."""
+    return data.split(b"\n", 1)[1] if b"\n" in data else b""
+
+
+def run_files(node_dir: str) -> list[str]:
+    """A node's run files, oldest first (the names start with a timestamp)."""
+    if not os.path.isdir(node_dir):
+        return []
+    return sorted(os.path.join(node_dir, f)
+                  for f in os.listdir(node_dir) if f.endswith(".log"))
+
 
 class NodeLog:
     def __init__(self, log_dir: str, node: str, ring_lines: int,
@@ -22,9 +38,11 @@ class NodeLog:
     def open_run(self) -> int:
         os.makedirs(self._dir, exist_ok=True)
         self._prune(self._keep_runs - 1)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        suffix = f"{time.time_ns() % 1_000_000:06d}"   # uniquify fast restarts
-        self.path = os.path.join(self._dir, f"{stamp}-{suffix}.log")
+        now = time.time_ns()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now // 10**9))
+        # nanoseconds within the second, so runs started in the same second
+        # still sort in start order (#253)
+        self.path = os.path.join(self._dir, f"{stamp}-{now % 10**9:09d}.log")
         self._ring.clear()
         self._offset = 0
         self._partial = b""
@@ -38,8 +56,11 @@ class NodeLog:
         self.path = runs[-1]
         size = os.path.getsize(self.path)
         with open(self.path, "rb") as f:
-            f.seek(max(0, size - 64 * 1024))     # tail window is plenty
+            start = max(0, size - _TAIL_WINDOW)  # tail window is plenty
+            f.seek(start)
             data = f.read()
+        if start:
+            data = _after_first_newline(data)  # opened mid-line
         # A line still being written (no trailing newline yet) must not
         # enter the ring as if complete; hold it back like read_new() does.
         *complete, partial = data.split(b"\n")
@@ -55,11 +76,23 @@ class NodeLog:
             return []
         try:
             with open(self.path, "rb") as f:
-                f.seek(self._offset)
+                size = f.seek(0, os.SEEK_END)
+                # Only the tail can reach the ring; decoding hours of unread
+                # output to keep ring_lines of it is an OOM risk (#87).
+                start = max(self._offset, size - _TAIL_WINDOW)
+                f.seek(start)
                 data = f.read()
         except OSError:
             return []
-        self._offset += len(data)
+        # Bytes actually read, not `size`: the file may have grown between
+        # the size probe and the read, and those bytes must not be re-read.
+        end = start + len(data)
+        if start > self._offset:
+            # The window opens mid-line: the held-back fragment lost its
+            # continuation, and the line straddling the edge is a fragment.
+            self._partial = b""
+            data = _after_first_newline(data)
+        self._offset = end
         data = self._partial + data
         *complete, self._partial = data.split(b"\n")
         lines = [c.decode(errors="replace") for c in complete]
@@ -68,13 +101,12 @@ class NodeLog:
 
     def tail(self, n: "int | None" = None) -> list[str]:
         lines = list(self._ring)
-        return lines if n is None else lines[-n:]
+        if n is None:
+            return lines
+        return lines[-n:] if n > 0 else []     # lines[-0:] would be all (#104)
 
     def _runs(self) -> list[str]:
-        if not os.path.isdir(self._dir):
-            return []
-        return sorted(os.path.join(self._dir, f)
-                      for f in os.listdir(self._dir) if f.endswith(".log"))
+        return run_files(self._dir)
 
     def _prune(self, keep: int) -> None:
         runs = self._runs()

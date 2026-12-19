@@ -91,3 +91,54 @@ def test_delete_when_path_is_directory_does_not_raise(tmp_path):
     (d / "victim.yaml").mkdir()      # path is a directory, not a file
     store = ProfileStore(str(d))
     store.delete("victim")           # must not raise (IsADirectoryError)
+
+
+def test_load_rejects_name_that_escapes_profiles_dir(tmp_path):
+    (tmp_path / "secret.yaml").write_text("selections: {}\n")
+    store = ProfileStore(str(tmp_path / "profiles"))
+    for name in ("../secret", "foo/bar"):
+        res = store.load(name)
+        assert res.profile is None
+        assert res.errors == [f"invalid profile name: {name!r}"]
+
+
+def test_list_profiles_skips_files_whose_stem_is_not_a_name(tmp_path):
+    d = tmp_path / "profiles"
+    d.mkdir()
+    (d / "foo.bar.yaml").write_text("selections: {}\n")   # load would reject it
+    (d / "ok.yaml").write_text("selections: {}\n")
+    assert ProfileStore(str(d)).list_profiles() == ["ok"]
+
+
+def test_delete_ignores_name_that_escapes_profiles_dir(tmp_path):
+    secret = tmp_path / "secret.yaml"
+    secret.write_text("selections: {}\n")
+    store = ProfileStore(str(tmp_path / "profiles"))
+    store.save(Profile(name="real"))          # so profiles/.. resolves
+    store.delete("../secret")
+    assert secret.exists()
+
+
+def test_save_failure_leaves_previous_file_intact(tmp_path, monkeypatch):
+    # A crash mid-write must not truncate the profile (#105).
+    import yaml
+
+    store = ProfileStore(str(tmp_path / "profiles"))
+    store.save(Profile(name="keep", selections={"camera": "mock"}))
+
+    def disk_full(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(yaml, "safe_dump", disk_full)
+    with pytest.raises(OSError):
+        store.save(Profile(name="keep", selections={"camera": "real"}))
+    assert store.load("keep").profile.selections == {"camera": "mock"}
+    assert not (tmp_path / "profiles" / "keep.yaml.tmp").exists()
+
+
+def test_a_yaml_date_override_loads_as_its_text(tmp_path):
+    d = tmp_path / "profiles"
+    d.mkdir()
+    (d / "p.yaml").write_text("overrides:\n  camera: {stamp: 2024-01-01}\n")
+    res = ProfileStore(str(d)).load("p")
+    assert res.profile.overrides == {"camera": {"stamp": "2024-01-01"}}

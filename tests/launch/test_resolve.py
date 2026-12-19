@@ -1,6 +1,9 @@
+import textwrap
+
+from sheppy.daemon.protocol import encode
 from sheppy.launch.descriptor import LaunchDescriptor
 from sheppy.launch.resolve import LaunchSpec, diff, resolve
-from sheppy.manifest import Alternative, Machine, Manifest, Node
+from sheppy.manifest import Alternative, Machine, Manifest, Node, load_manifest
 
 
 def manifest(machines=(), nodes=()):
@@ -70,7 +73,7 @@ def test_param_value_with_single_quote_is_escaped():
     import shlex as _shlex
     tokens = _shlex.split(text)
     assert tokens == ["exec", "ros2", "run", "p", "e", "--ros-args", "-p",
-                      "msg:=x'; touch /tmp/PWNED; echo '"]
+                      "msg:=\"x'; touch /tmp/PWNED; echo '\""]
 
 
 def test_launch_file_param_with_single_quote_is_escaped():
@@ -114,6 +117,17 @@ def test_diff_empty_when_converged():
     assert diff(desired, {"a": actual("a", "running")}) == []
 
 
+def test_diff_ignores_params_when_the_descriptor_is_identical():
+    # #71: params are baked into the descriptor, so a params dict that
+    # differs while the command is the same must not restart the node
+    spec = make_spec("a")
+    desired = {"a": LaunchSpec(node="a", alt_id="a",
+                               descriptor=spec.descriptor, params={"x": 1})}
+    live = actual("a", "running")
+    live["spec"]["params"] = {"x": 1.0, "y": "stale"}
+    assert diff(desired, {"a": live}) == []
+
+
 def test_resolve_catches_launcher_raising_and_returns_none_spec():
     class BoomLauncher:
         kind = "boom"
@@ -129,6 +143,40 @@ def test_resolve_catches_launcher_raising_and_returns_none_spec():
     assert any("n" in w and "boom" in w and "kaboom" in w for w in warnings)
 
 
+def test_resolve_rejects_launcher_returning_non_descriptor():
+    # A dict would yield a LaunchSpec whose to_wire() raises AttributeError
+    # in the CLI/TUI, outside any guard (#69).
+    class DictLauncher:
+        kind = "dicty"
+
+        def launch(self, alt, params, ctx):
+            return {"supervise": "inherit", "start": ["true"]}
+
+    from sheppy.launch.registry import LauncherRegistry
+    reg = LauncherRegistry([DictLauncher()])
+    alt = Alternative(id="a", kind="dicty")
+    spec, warnings = resolve(manifest(), "n", alt, {}, registry=reg)
+    assert spec is None
+    assert any("n" in w and "dicty" in w and "LaunchDescriptor" in w
+               for w in warnings)
+
+
+def test_resolve_rejects_invalid_descriptor():
+    class HalfLauncher:
+        kind = "half"
+
+        def launch(self, alt, params, ctx):
+            # detached with neither watch nor poll fails validate()
+            return LaunchDescriptor.detached("x", ["true"])
+
+    from sheppy.launch.registry import LauncherRegistry
+    reg = LauncherRegistry([HalfLauncher()])
+    alt = Alternative(id="a", kind="half")
+    spec, warnings = resolve(manifest(), "n", alt, {}, registry=reg)
+    assert spec is None
+    assert any("half" in w and "watch" in w for w in warnings)
+
+
 def test_resolve_emits_descriptor_wire(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPPY_HOME", str(tmp_path))
     from sheppy.launch import resolve
@@ -139,3 +187,24 @@ def test_resolve_emits_descriptor_wire(tmp_path, monkeypatch):
     assert "argv" not in wire
     assert wire["descriptor"]["supervise"] == "inherit"
     assert "ros2 run p e" in wire["descriptor"]["start"][2]
+
+
+def test_a_yaml_date_param_reaches_the_daemon_and_the_launch_file(tmp_path):
+    # #188: the request failed to encode; a launch arg must not get quotes.
+    p = tmp_path / "system.yaml"
+    p.write_text(textwrap.dedent("""\
+        nodes:
+          - name: camera
+            alternatives:
+              - {id: rs, kind: launch_file, package: pkg, launch_file: a.py,
+                 params: {stamp: 2024-01-01}}
+              - {id: exe, kind: executable, package: pkg, executable: cam,
+                 params: {stamp: 2024-01-01, days: [2024-01-02]}}
+        """))
+    lf, exe = load_manifest(str(p)).manifest.node("camera").alternatives
+    spec, _ = resolve(manifest(), "camera", lf, lf.params)
+    encode(spec.to_wire())
+    assert cmd(spec).endswith(" 'stamp:=2024-01-01'")
+    spec, _ = resolve(manifest(), "camera", exe, exe.params)
+    encode(spec.to_wire())
+    assert """-p 'stamp:="2024-01-01"'""" in cmd(spec)

@@ -4,8 +4,10 @@ import sys
 
 import pytest
 
-from sheppy.daemon.client import DaemonClient, DaemonError
+from sheppy import __version__
+from sheppy.daemon.client import DaemonClient, DaemonError, spawn_daemon
 from sheppy.daemon.config import socket_path
+from sheppy.daemon.protocol import encode
 
 SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
 
@@ -107,3 +109,80 @@ async def test_cancelled_request_does_not_kill_connection(client):
     # the late reply for `doomed` arrived above; the pump must survive it
     assert (await client.request("status"))["ok"]
     assert client.connected
+
+
+async def test_spawn_daemon_sends_stderr_to_daemon_log(tmp_path, monkeypatch):
+    # A daemon that dies before it can log anything must still leave a
+    # trace (#88): its stderr is appended to logs/sheppyd.log.
+    monkeypatch.setenv("SHEPPY_HOME", str(tmp_path))
+    fake = tmp_path / "fake-python"
+    fake.write_text("#!/bin/sh\necho 'boom from stderr' >&2\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(fake))
+    spawn_daemon()
+    log = tmp_path / "logs" / "sheppyd.log"
+
+    async def written():
+        while not (log.exists() and "boom from stderr" in log.read_text()):
+            await asyncio.sleep(0.02)
+    await asyncio.wait_for(written(), 5)
+
+
+async def test_spawn_daemon_creates_home_owner_only(tmp_path, monkeypatch):
+    # spawn_daemon() now creates the home (for the log dir) before sheppyd
+    # does; the state file with node specs lives there, so 0o700 like
+    # sheppyd's own makedirs, not the umask default.
+    home = tmp_path / "home"
+    monkeypatch.setenv("SHEPPY_HOME", str(home))
+    fake = tmp_path / "fake-python"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(fake))
+    spawn_daemon()
+    assert os.stat(home).st_mode & 0o777 == 0o700
+
+
+async def test_daemon_exit_reaches_callback_as_disconnected(client):
+    # #108: the pump learns of the socket closing first; without telling
+    # its callbacks, the TUI kept showing the last-known state.
+    events: list = []
+    client.on_event(events.append)
+    await client.request("shutdown")
+
+    async def gone():
+        while {"event": "disconnected"} not in events:
+            await asyncio.sleep(0.02)
+    await asyncio.wait_for(gone(), 5)
+    assert client.connected is False
+
+
+async def test_connect_records_daemon_version(client):
+    assert client.daemon_version == __version__
+    assert client.version_mismatch() is None
+
+
+async def test_stale_daemon_version_is_reported(tmp_path, monkeypatch):
+    """A daemon left running across an upgrade still says its old
+    version in the hello; the client surfaces it (#58)."""
+    monkeypatch.setenv("SHEPPY_HOME", str(tmp_path))
+
+    async def old_daemon(reader, writer):
+        writer.write(encode({"event": "hello", "sheppyd": "0.1",
+                             "protocol": 2}))
+        await writer.drain()
+        await reader.read()
+
+    server = await asyncio.start_unix_server(
+        old_daemon, socket_path(str(tmp_path)))
+    c = DaemonClient(str(tmp_path))
+    try:
+        assert await c.connect(spawn=False) is True
+        assert c.daemon_version == "0.1"
+        assert c.version_mismatch() == (
+            f"sheppyd 0.1 is not this client's {__version__}; "
+            "run 'sheppy daemon stop' to restart it")
+    finally:
+        await c.close()
+        # No wait_closed(): on CPython 3.12 it never returns once the last
+        # connection has already gone (gh-109538 lineage), and 3.13 fixed it.
+        server.close()
