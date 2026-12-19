@@ -16,10 +16,28 @@ class AlternativeRow(ListItem):
     asynchronously, so its rows can be out of step with the app's node
     cursor."""
 
-    def __init__(self, node: Node, alt: Alternative, *children, **kwargs):
-        super().__init__(*children, **kwargs)
+    def __init__(self, node: Node, alt: Alternative, is_sel: bool, **kwargs):
+        main, sub = _labels(alt, is_sel)
+        super().__init__(Vertical(Label(main, classes="alt-main"),
+                                  Label(sub, classes="alt-sub")), **kwargs)
         self.node = node
         self.alt = alt
+
+    def set(self, node: Node, alt: Alternative, is_sel: bool) -> None:
+        """Show another alternative in place: remounting rows on every
+        cursor move cost most of a keypress (#271)."""
+        self.node, self.alt = node, alt
+        for label, text in zip(self.query(Label), _labels(alt, is_sel)):
+            label.update(text)
+
+
+def _labels(alt, is_sel) -> tuple:
+    radio = "◉" if is_sel else "○"
+    ckey = "green" if is_sel else "muted"
+    pkg = alt.package or alt.command or "—"
+    counts = f"↑{len(alt.publishes)} ↓{len(alt.subscribes)}"
+    return (f"{c(ckey, radio)} {escape(alt.id)}",
+            c("muted", f"{alt.kind} · {pkg}   {counts}"))
 
 
 class AlternativesPanel(ListView):
@@ -71,18 +89,26 @@ class AlternativesPanel(ListView):
 
     async def show(self, node: Node, selected_id: "str | None") -> None:
         async with self._rebuild:
-            await self.clear()
-            for j, alt in enumerate(node.alternatives):
-                await self.append(AlternativeRow(
-                    node, alt, self._widget(alt, alt.id == selected_id),
-                    id=f"alt-{j}"))
-            # append() leaves the index at None (#112), so no row would be
-            # highlighted and the detail tabs would stay blank until Enter.
-            # Land on the selected alternative, else the first.
-            if node.alternatives:
+            alts = node.alternatives
+            rows = [r for r in self.children if isinstance(r, AlternativeRow)]
+            stale = [r for r in self.children if not isinstance(r, AlternativeRow)]
+            stale += rows[len(alts):]
+            for row, alt in zip(rows, alts):
+                row.set(node, alt, alt.id == selected_id)
+            if stale:
+                await self.remove_children(stale)
+            if len(alts) > len(rows):
+                await self.extend(
+                    AlternativeRow(node, alt, alt.id == selected_id,
+                                   id=f"alt-{j}")
+                    for j, alt in enumerate(alts[len(rows):], len(rows)))
+            # Land on the selected alternative, else the first (#112).
+            # Through None, so a row reused at the same index still posts
+            # its highlight.
+            self.index = None
+            if alts:
                 self.index = next(
-                    (j for j, a in enumerate(node.alternatives)
-                     if a.id == selected_id), 0)
+                    (j for j, a in enumerate(alts) if a.id == selected_id), 0)
 
     async def show_note(self, text: str) -> None:
         async with self._rebuild:
@@ -90,20 +116,10 @@ class AlternativesPanel(ListView):
             await self.append(ListItem(
                 Label(text, classes="alt-note", markup=False), disabled=True))
 
-    def _widget(self, alt, is_sel):
-        radio = "◉" if is_sel else "○"
-        ckey = "green" if is_sel else "muted"
-        pkg = alt.package or alt.command or "—"
-        counts = f"↑{len(alt.publishes)} ↓{len(alt.subscribes)}"
-        return Vertical(
-            Label(f"{c(ckey, radio)} {escape(alt.id)}", classes="alt-main"),
-            Label(c("muted", f"{alt.kind} · {pkg}   {counts}"), classes="alt-sub"),
-        )
-
     def on_list_view_highlighted(self, event) -> None:
         event.stop()
-        row = self.highlighted_row()
-        if row is not None:
+        row = event.item            # None for show()'s pass through None
+        if isinstance(row, AlternativeRow):
             self.post_message(self.AlternativeHighlighted(row.node, row.alt))
 
     def on_list_view_selected(self, event) -> None:

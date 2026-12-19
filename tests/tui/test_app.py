@@ -253,7 +253,7 @@ async def test_stale_alternatives_pane_acts_only_on_what_a_row_shows():
         camera = app.manifest.node("camera")
         panel = app.query_one("#alternatives")
         for alt in camera.alternatives:
-            await panel.append(AlternativeRow(camera, alt, panel._widget(alt, False)))
+            await panel.append(AlternativeRow(camera, alt, False))
         await pilot.pause()
         stale = [i for i, row in enumerate(panel.children) if row.node is camera]
         assert len(panel.children) > len(planner.alternatives) and stale
