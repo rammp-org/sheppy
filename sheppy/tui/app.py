@@ -10,7 +10,7 @@ from textual.reactive import reactive
 from textual.widgets import Static, TabbedContent
 
 from sheppy.launch import diff, resolve
-from sheppy.launch.resolve import changes, same
+from sheppy.launch.resolve import changes, fmt, same
 from sheppy.manifest import LoadResult, Node
 from sheppy.profiles import ProfileState, ProfileStore, reconcile
 from sheppy.tui.daemon_modals import ConvergeModal
@@ -85,6 +85,10 @@ class SheppyApp(App):
         self._client = client
         self.actual: dict = {}
         self._refresh_queued = False
+        # node -> ((alt id, params), spec) _spec_drift last resolved: a
+        # refresh runs it for every running node, and resolving dumps each
+        # node's params to YAML (#279).
+        self._resolved: dict = {}
         self.daemon_connected = False
         self._connect_lock = asyncio.Lock()
         self._current_orphan: "str | None" = None
@@ -281,10 +285,17 @@ class SheppyApp(App):
             return f"running {running}, nothing selected"
         if alt.id != running:
             return f"running {running}, selected {alt.id}"
-        spec, _ = resolve(self.manifest, node.name, alt,
-                          self.state.effective_params(node.name),
-                          manifest_dir=os.path.dirname(
-                              os.path.abspath(self.path or "system.yaml")))
+        params = self.state.effective_params(node.name)
+        key = (alt.id, fmt(params))     # fmt: 1 and True differ to ROS (#230)
+        hit = self._resolved.get(node.name)
+        if hit and hit[0] == key:
+            spec = hit[1]
+        else:
+            spec, _ = resolve(self.manifest, node.name, alt, params,
+                              manifest_dir=os.path.dirname(
+                                  os.path.abspath(self.path or "system.yaml")))
+            if spec is not None:
+                self._resolved[node.name] = (key, spec)
         # drift = the selection builds another command (#182)
         if spec is None or recorded.get("descriptor") == spec.descriptor.to_wire():
             return None

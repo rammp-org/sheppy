@@ -67,6 +67,28 @@ def test_drift_names_the_reason(selected, running, reason):
     assert app._drift(app.manifest.node("camera"), running) == reason
 
 
+def test_drift_resolves_again_only_when_the_params_change(monkeypatch):
+    # _drift runs for every running node on each status refresh (#279).
+    import sheppy.tui.app as app_mod
+    real, calls = app_mod.resolve, []
+
+    def counting(*a, **kw):
+        calls.append(a[1])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(app_mod, "resolve", counting)
+    app = SheppyApp(load_manifest(MANIFEST), path=MANIFEST)
+    app.state.select("camera", "realsense")
+    node, running = (app.manifest.node("camera"),
+                     payload("camera", "running", alt="realsense"))
+    assert app._drift(node, running) is None
+    assert app._drift(node, running) is None
+    assert calls == ["camera"]
+    app.state.override("camera", "enable_depth", False)
+    assert app._drift(node, running) == "params changed"
+    assert calls == ["camera", "camera"]
+
+
 async def test_converge_node_survives_launcher_raising(monkeypatch):
     fake = FakeDaemonClient()
     app = make_app(fake)
