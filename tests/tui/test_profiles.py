@@ -157,7 +157,7 @@ async def _select_first_alt(app, pilot):
     app.query_one("#alternatives").index = 0
     await pilot.pause()
     await pilot.press("enter")
-    await pilot.pause()
+    await pilot.pause(0.2)     # param rows wait for the cursor to rest (#261)
 
 
 async def test_p_focuses_the_first_param_field_on_detail(tmp_path):
