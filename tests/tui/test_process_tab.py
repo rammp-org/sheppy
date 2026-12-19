@@ -78,8 +78,7 @@ async def test_orphan_rows_render_and_stop_works():
     app = make_app(fake)
     async with app.run_test() as pilot:
         await pilot.pause()
-        rows = " ".join(str(l.content)
-                        for l in app.query("NodeList Label"))
+        rows = " ".join(r.render().plain for r in app.query("NodeRow"))
         assert "old_recorder" in rows and "bag_v1" in rows
         divider = " ".join(str(l.content)
                            for l in app.query(".orphan-divider Label"))
@@ -198,12 +197,12 @@ async def test_status_events_keep_the_orphan_rows_mounted():
         await pilot.pause()
         divider = app.query_one(".orphan-divider")
         row = app.query_one(".orphan-row")
-        before = str(row.query_one(".col-status").content)
+        before = row.cell("status")
         fake.push(payload("old_recorder", "running", alt="bag_v1"))
         await pilot.pause(0.1)
         assert app.query_one(".orphan-divider") is divider
         assert app.query_one(".orphan-row") is row
-        assert str(row.query_one(".col-status").content) != before
+        assert row.cell("status") != before
 
 
 async def test_orphan_rebuild_cancelled_part_way_is_redone():
@@ -222,7 +221,7 @@ async def test_orphan_rebuild_cancelled_part_way_is_redone():
         await nodes.set_orphans(orphans)
         await pilot.pause()
         assert len(app.query(".orphan-divider")) == 1
-        assert len(app.query(".orphan-row .col-status")) == 1
+        assert len(app.query(".orphan-row")) == 1
 
 
 async def test_enter_in_a_param_field_applies_the_edit():

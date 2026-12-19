@@ -80,7 +80,7 @@ async def test_load_applies_profile(tmp_path):
         bar = str(app.query_one("#profilebar").content)
         assert "mocked" in bar and "*" not in bar
         # node row reflects the applied selection (alt column)
-        assert "mock" in str(app.query_one("#node-0 .col-alt").content)
+        assert "mock" in app.query_one("#node-0").cell("alt")
 
 
 async def test_load_over_unsaved_changes_asks_first(tmp_path):

@@ -161,7 +161,7 @@ async def test_converge_all_keeps_an_event_newer_than_its_status_reply():
         await pilot.pause()
         assert app.actual["camera"]["state"] == "crashed"
         assert st.glyph(st.Status.CRASHED) in \
-            str(app.query_one("#node-0 .col-status").content)
+            app.query_one("#node-0").cell("status")
 
 
 async def test_converge_all_leaves_orphans_alone():
@@ -309,7 +309,7 @@ async def test_snapshot_copies_running_set_and_skips_orphans():
         await pilot.pause()
         assert app.state.selected("camera") == "mock_camera"
         assert app.state.is_dirty is True
-        assert "mock_camera" in str(app.query_one("#node-0 .col-alt").content)
+        assert "mock_camera" in app.query_one("#node-0").cell("alt")
         assert any("old_recorder" in w for w in app._runtime_warnings)
 
 

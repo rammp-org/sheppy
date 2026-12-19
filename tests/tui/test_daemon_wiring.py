@@ -19,7 +19,7 @@ async def test_connected_daemon_renders_running_glyph_and_footer():
     app = make_app(fake)
     async with app.run_test() as pilot:
         await pilot.pause()
-        cell = str(app.query_one("#node-0 .col-status").content)
+        cell = app.query_one("#node-0").cell("status")
         assert st.glyph(st.Status.RUNNING) in cell
         footer = str(app.query_one("#sf-daemon").content)
         assert "●" in footer and "1/11" in footer
@@ -29,7 +29,7 @@ async def test_offline_daemon_shows_unknown_and_offline_footer():
     app = make_app(FakeDaemonClient(connect_ok=False))
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert "?" in str(app.query_one("#node-0 .col-status").content)
+        assert "?" in app.query_one("#node-0").cell("status")
         assert "offline" in str(app.query_one("#sf-daemon").content)
         assert app._client.spawn_attempts == [False]   # browsing never spawns
 
@@ -67,7 +67,7 @@ async def test_daemon_dropping_during_connect_renders_offline_not_crash():
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app.daemon_connected is False
-        assert "?" in str(app.query_one("#node-0 .col-status").content)
+        assert "?" in app.query_one("#node-0").cell("status")
         assert "offline" in str(app.query_one("#sf-daemon").content)
 
 
@@ -200,7 +200,7 @@ async def test_crash_event_updates_glyph_live():
         fake.push(payload("camera", "crashed"))
         await pilot.pause()
         assert st.glyph(st.Status.CRASHED) in \
-            str(app.query_one("#node-0 .col-status").content)
+            app.query_one("#node-0").cell("status")
 
 
 async def test_burst_of_status_events_refreshes_once():
@@ -232,7 +232,7 @@ async def test_drift_marker_when_selection_differs_from_running():
         await pilot.press("enter", "up", "enter")
         await pilot.pause()
         assert app.state.selected("camera") == "realsense"
-        assert "Δ" in str(app.query_one("#node-0 .col-status").content)
+        assert "Δ" in app.query_one("#node-0").cell("status")
 
 
 async def test_launch_without_profile_adopts_running_nodes_cleanly():
@@ -242,8 +242,8 @@ async def test_launch_without_profile_adopts_running_nodes_cleanly():
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app.state.selected("camera") == "mock_camera"
-        assert "Δ" not in str(app.query_one("#node-0 .col-status").content)
-        assert "mock_camera" in str(app.query_one("#node-0 .col-alt").content)
+        assert "Δ" not in app.query_one("#node-0").cell("status")
+        assert "mock_camera" in app.query_one("#node-0").cell("alt")
         assert app.state.is_dirty is False
         assert app.state.active_profile_name is None
 
@@ -255,7 +255,7 @@ async def test_adoption_carries_param_overrides_without_drift():
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app.state.effective_params("camera")["enable_depth"] is False
-        assert "Δ" not in str(app.query_one("#node-0 .col-status").content)
+        assert "Δ" not in app.query_one("#node-0").cell("status")
 
 
 async def test_adoption_includes_crashed_so_space_relaunches_it():
@@ -305,11 +305,11 @@ async def test_no_drift_marker_when_selection_matches_running():
         await pilot.press("enter")              # into camera's alternatives
         await pilot.pause()
         assert app.state.selected("camera") == "realsense"   # adopted
-        assert "Δ" not in str(app.query_one("#node-0 .col-status").content)
+        assert "Δ" not in app.query_one("#node-0").cell("status")
         await pilot.press("enter")              # de-select it (#52)
         await pilot.pause()
         assert app.state.selected("camera") is None
-        assert "Δ" in str(app.query_one("#node-0 .col-status").content)
+        assert "Δ" in app.query_one("#node-0").cell("status")
 
 
 async def test_daemon_death_renders_offline_and_warns():
@@ -325,7 +325,7 @@ async def test_daemon_death_renders_offline_and_warns():
         fake.push({"event": "disconnected"})
         await pilot.pause()
         assert app.daemon_connected is False
-        assert "?" in str(app.query_one("#node-0 .col-status").content)
+        assert "?" in app.query_one("#node-0").cell("status")
         assert "offline" in str(app.query_one("#sf-daemon").content)
         assert any("connection lost" in w for w in app._runtime_warnings)
         await pilot.press("space")          # reconnects, restarting sheppyd
@@ -390,7 +390,7 @@ async def test_type_only_param_change_is_drift_and_names_the_params():
         await pilot.pause()
         value = app.state.effective_params("camera")["enable_depth"]
         assert type(value) is int and value == 1
-        assert "Δ" not in str(app.query_one("#node-0 .col-status").content)
+        assert "Δ" not in app.query_one("#node-0").cell("status")
         app.state.override("camera", "enable_depth", True)  # the manifest's
         await pilot.press("r")
         await pilot.pause()
