@@ -58,4 +58,6 @@ class StatusFooter(Horizontal):
                     f"{c('fg', f'{running}/{total} running')}")
         else:
             text = c("muted", "sheppyd ○ offline")
-        self.query_one("#sf-daemon", Static).update(text)
+        daemon = self.query_one("#sf-daemon", Static)
+        if daemon.content != text:
+            daemon.update(text)

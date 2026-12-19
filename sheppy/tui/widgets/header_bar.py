@@ -47,7 +47,9 @@ class HeaderBar(Horizontal):
             clock = self.query_one("#hb-clock", Static)
         except NoMatches:
             return
-        clock.update(c("muted", f"◷ {datetime.now().strftime('%H:%M:%S')}"))
+        # Always the same width, so no layout.
+        clock.update(c("muted", f"◷ {datetime.now().strftime('%H:%M:%S')}"),
+                     layout=False)
         self._draw()
 
     def update_state(self, profile_name, dirty, path, node_count,
@@ -69,13 +71,20 @@ class HeaderBar(Horizontal):
         self._pending = None
         name = profile_name or "<none>"
         dirty_mark = c("yellow", "*") if dirty else ""
-        profilebar.update(f"{c('purple', '◆ profile')} {escape(name)}{dirty_mark}")
+        _set(profilebar, f"{c('purple', '◆ profile')} {escape(name)}{dirty_mark}")
         source = c("muted", f"{path or '<no file>'} · {node_count} nodes")
         if running is not None:
             source += f" {c('muted', '·')} {c('green', f'● {running} running')}"
-        source_w.update(source)
+        _set(source_w, source)
         if error_count:
             errtext = c("red", f"✕ {error_count} error(s)")
         else:
             errtext = c("muted", "✓ no errors")
-        errors_w.update(errtext)
+        _set(errors_w, errtext)
+
+
+def _set(widget: Static, text: str) -> None:
+    # update() lays out the whole screen; a status event usually leaves
+    # the text as it was.
+    if widget.content != text:
+        widget.update(text)

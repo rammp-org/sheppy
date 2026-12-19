@@ -51,3 +51,27 @@ async def test_header_brand_is_the_sheep_and_the_dog():
     app = _Harness()
     async with app.run_test():
         assert "🐑🐕 sheppy" in str(app.query_one("#hb-brand").content)   # #54
+
+
+async def test_header_updates_only_text_that_changed(monkeypatch):
+    # Static.update lays out the whole screen (#281).
+    from textual.widgets import Static
+    app = _Harness()
+    async with app.run_test():
+        hb = app.query_one(HeaderBar)
+        hb.update_state("p", False, "system.yaml", 12, 0, running=3)
+        updated = []
+        monkeypatch.setattr(Static, "update", lambda self, *a, **kw:
+                            updated.append(self.id))
+        hb.update_state("p", False, "system.yaml", 12, 0, running=3)
+        assert updated == []
+        hb.update_state("p", False, "system.yaml", 12, 0, running=4)
+        assert updated == ["hb-source"]
+
+
+async def test_clock_is_laid_out_at_its_full_width():
+    app = _Harness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        clock = app.query_one("#hb-clock")
+        assert clock.region.width == len("◷ 00:00:00")
