@@ -211,6 +211,9 @@ node's log, and the node shows as launching while it runs. If the pull fails
 starts from the cached image and the log says so. If the image is not on the
 machine, the launch fails with docker's error in the log.
 
+An image pinned by digest (`image: org/arm@sha256:...`) can't change, so it
+is pulled only when it is not on the machine.
+
 Each launch waits for the pull. On a machine that cannot reach the registry,
 the pull can take a while to fail before the cached image is used. A registry
 that accepts connections but never answers holds the launch indefinitely;
