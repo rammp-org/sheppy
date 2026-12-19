@@ -31,7 +31,8 @@ class AlternativeRow(ListItem):
 
     def render(self) -> Content:
         main, sub = _labels(self.alt, self._is_sel)
-        return Content.from_markup(f"[b]{main}[/b]\n{sub}")
+        return Content("\n").join([Content.from_markup(main).stylize("bold"),
+                                   Content.from_markup(sub)])
 
 
 def _labels(alt, is_sel) -> tuple:
