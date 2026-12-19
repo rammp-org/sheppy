@@ -1,3 +1,4 @@
+from textual import events
 from textual.app import ComposeResult
 from tests.tui.widgets._themed import ThemedApp, plain
 from sheppy.manifest import Node, Alternative
@@ -58,30 +59,32 @@ async def test_selected_params_are_fields_yellow_when_edited():
         dt.show(Node(name="camera", alternatives=[alt]), alt,
                 params={"rate": 30, "frame": "base"})
         await pilot.pause()
-        fields = app.query_one(ParamFields)
-        # one column of values, under a params label, with no inline hint
-        assert plain(fields.query_one("#params-above")) == (
-            'params\n  rate   30  ← 10\n  frame  "base"')
+        fields, row = app.query_one(ParamFields), app.query_one(ParamRow)
         theme = app.theme_variables
-        for i, param in enumerate(("rate", "frame")):
-            fields.edit(i)
-            await pilot.pause()
-            row = app.query_one(ParamRow)
-            assert row.param == param and app.focused is row.query_one(Input)
-            field, key = row.query_one(Input), row.query_one(".param-key")
-            if param == "rate":
-                assert field.value == "30"
-                assert plain(row.query_one(".param-note")) == "← 10"
-                assert field.styles.color == Color.parse(theme["warning"])
-                assert key.styles.color == Color.parse(theme["warning"])
-            else:
-                assert field.value == '"base"'
-                assert plain(row.query_one(".param-note")) == ""
-                assert field.styles.color == Color.parse(theme["foreground"])
-                assert key.styles.color == Color.parse(theme["muted"])
-                assert field.styles.text_style.underline
+        # the field holds the first param; one column of values, under a
+        # params label, with no inline hint
+        assert row.param == "rate" and row.query_one(Input).value == "30"
+        assert plain(row.query_one(".param-key")) == "  rate   "
+        assert plain(row.query_one(".param-note")) == "← 10"
+        assert row.query_one(Input).styles.color == Color.parse(
+            theme["warning"])                       # the palette's yellow
+        assert row.query_one(".param-key").styles.color == Color.parse(
+            theme["warning"])
+        assert plain(fields.query_one("#params-above")) == "params"
+        assert plain(fields.query_one("#params-below")) == '  frame  "base"'
+
+        fields.edit(1)
+        await pilot.pause()
+        assert row.param == "frame" and row.query_one(Input).value == '"base"'
+        assert plain(row.query_one(".param-note")) == ""
+        assert row.query_one(Input).styles.color == Color.parse(
+            theme["foreground"])
+        assert row.query_one(".param-key").styles.color == Color.parse(
+            theme["muted"])                         # as the grid's labels
+        assert row.query_one(Input).styles.text_style.underline
+        # the param the field left, drawn as the field draws it
         assert plain(fields.query_one("#params-above")) == (
-            "params\n  rate   30  ← 10")      # the rows around the field
+            "params\n  rate   30  ← 10")
         assert not fields.query_one("#params-below").display
 
 
@@ -97,7 +100,7 @@ async def test_a_node_with_hundreds_of_params_mounts_one_field():
                                        alt, params=params)
         await pilot.pause()
         assert len(app.query(ParamRow)) == 1
-        assert plain(app.query_one("#params-above")).count("\n") == 300
+        assert plain(app.query_one("#params-below")).count("\n") == 298
 
 
 async def test_tab_and_a_click_move_the_field():
@@ -127,19 +130,48 @@ async def test_tab_and_a_click_move_the_field():
         assert row.param == "a"
 
 
-async def test_another_nodes_params_put_the_field_away():
+class _EditsHarness(_Harness):
+    def __init__(self) -> None:
+        super().__init__()
+        self.edits = []
+
+    def on_param_row_edited(self, event) -> None:
+        self.edits.append((event.param, event.value))
+
+
+async def test_enter_applies_to_its_param_with_a_tab_queued_behind_it():
+    # Keys queue up on a slow machine: the Tab moved the field to the next
+    # param before the Enter's Submitted message was handled (#271).
+    app = _EditsHarness()
+    async with app.run_test() as pilot:
+        params = {"rate": 1, "frame": "base"}
+        alt = Alternative(id="sim", kind="process", command="true",
+                          params=params)
+        app.query_one(DetailTabs).show(Node(name="n", alternatives=[alt]),
+                                       alt, params=params)
+        await pilot.pause()
+        app.query_one(ParamFields).focus_first()
+        await pilot.pause()
+        app.query_one(ParamRow).query_one(Input).value = "5"
+        app.post_message(events.Key("enter", None))
+        app.post_message(events.Key("tab", None))
+        await pilot.pause()
+        assert app.edits == [("rate", 5)]
+
+
+async def test_another_nodes_params_move_the_field_to_the_first():
     app = _Harness()
     async with app.run_test() as pilot:
         alt = Alternative(id="sim", kind="process", command="true",
-                          params={"rate": 1})
+                          params={"rate": 1, "frame": "base"})
         dt = app.query_one(DetailTabs)
         dt.show(Node(name="a", alternatives=[alt]), alt, params=alt.params)
-        app.query_one(ParamFields).focus_first()
+        app.query_one(ParamFields).edit(1)
         await pilot.pause()
         dt.show(Node(name="b", alternatives=[alt]), alt, params=alt.params)
         await pilot.pause()
-        assert not app.query_one(ParamRow).display
-        assert plain(app.query_one("#params-above")) == "params\n  rate  1"
+        row = app.query_one(ParamRow)
+        assert (row.node, row.param) == ("b", "rate")
 
 
 def test_a_long_key_pushes_only_its_own_value():

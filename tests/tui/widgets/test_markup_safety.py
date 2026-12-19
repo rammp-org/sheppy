@@ -7,7 +7,7 @@ not raise textual.markup.MarkupError."""
 from textual.content import Content
 from sheppy.manifest import Machine, Manifest, Node, Alternative, LoadResult, ValidationError
 from sheppy.tui.app import SheppyApp
-from sheppy.tui.widgets.detail_tabs import DetailTabs, ParamFields, ParamRow
+from sheppy.tui.widgets.detail_tabs import DetailTabs, ParamRow
 from sheppy.tui.widgets.theme import c
 from tests.tui.widgets._themed import plain
 
@@ -83,11 +83,7 @@ async def test_params_with_markup_render_literally():
                         [], True, drift=f"x{BAD}",
                         selected={f"k{BAD}": "w"})    # a changed param
         await pilot.pause()
-        assert (f'k{BAD}  "w{BAD}"  ← "v{BAD}"'          # the selected alternative
-                in plain(app.query_one("#params-above")))
-        app.query_one(ParamFields).focus_first()
-        await pilot.pause()
-        row = app.query_one(ParamRow)
+        row = app.query_one(ParamRow)            # the selected alternative
         assert str(row.query_one(".param-key").content).strip() == f"k{BAD}"
         assert BAD in plain(row.query_one(".param-note"))
         dt.show(Node(name="n", alternatives=[alt]), alt)    # read-only

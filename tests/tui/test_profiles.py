@@ -145,8 +145,8 @@ async def test_load_modal_escape_does_not_steal_focus(tmp_path):
 
 
 def _field(app, param):
-    row = app.query_one(ParamRow)         # the one field, on the edited param
-    assert row.display and row.param == param
+    row = app.query_one(ParamRow)          # the one field, moved to `param`
+    assert row.param == param
     return row.query_one(Input)
 
 

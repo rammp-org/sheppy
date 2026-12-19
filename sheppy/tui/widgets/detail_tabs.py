@@ -109,7 +109,7 @@ class DetailTabs(Vertical):
             self.query_one("#detail-yaml", Static).update(self._yaml(self._alt))
 
     def on_tabbed_content_tab_activated(self, event) -> None:
-        self._draw_yaml()            # the event bubbles on to the app
+        self._draw_yaml()
 
     def focus_params(self) -> None:
         self.activate("tab-detail")
@@ -254,7 +254,8 @@ def _param_rows(row, params: dict) -> list:
 
 
 class ParamInput(Input):
-    """Input whose Ctrl+V never wipes the field.
+    """Input whose Ctrl+V never wipes the field, and whose Enter applies at
+    once.
 
     Most terminals pass Ctrl+V to the app as a key instead of pasting, and
     Input then pastes Textual's own clipboard, which is empty unless text was
@@ -262,6 +263,11 @@ class ParamInput(Input):
     The terminal's paste (Ctrl+Shift+V, Cmd+V) arrives as a paste event and
     goes through Input's paste handling unchanged.
     """
+
+    def action_submit(self) -> None:
+        # Not by a Submitted message: a Tab queued behind the Enter moves
+        # the row to the next param before the message is handled (#271).
+        self.parent.submit(self.value)
 
     def action_paste(self) -> None:
         if self.app.clipboard:
@@ -273,9 +279,9 @@ class ParamInput(Input):
 
 
 class ParamRow(Horizontal):
-    """The param being edited, as a field (#194): Enter applies it, Esc or
-    leaving the field puts back its value. ParamFields moves this one row
-    from param to param."""
+    """A param as a field (#194): Enter applies it, Esc or leaving the field
+    puts back its value. ParamFields moves this one row from param to
+    param."""
 
     DEFAULT_CSS = """
     ParamRow { height: 1; overflow-x: auto; scrollbar-size-horizontal: 0; }
@@ -311,12 +317,11 @@ class ParamRow(Horizontal):
         yield Static("", classes="param-note")
 
     def on_mount(self) -> None:
-        self.set(self.value, self.manifest)   # set() before mount (#263)
+        self._paint()
 
     def show(self, node: str, param: str, key: str, value, manifest) -> None:
         self.node, self.param, self._key = node, param, key
-        if self.is_mounted:
-            self.query_one(".param-key", Static).update(key)
+        self.query_one(".param-key", Static).update(key)
         self.set(value, manifest)
 
     def set(self, value, manifest) -> None:
@@ -325,7 +330,6 @@ class ParamRow(Horizontal):
             field = self.query_one(Input)
             field.value = param_text(value)
             field.cursor_position = len(field.value)
-            field.refresh(layout=True)      # its width follows the value
             self._paint()
 
     def _paint(self, error: str = "") -> None:
@@ -335,13 +339,12 @@ class ParamRow(Horizontal):
             c("red", error) if error else
             c("muted", f"← {fmt(self.manifest)}") if edited else "")
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        event.stop()
-        if event.value == param_text(self.value):
+    def submit(self, text: str) -> None:
+        if text == param_text(self.value):
             self._paint()   # clears a parse error from an earlier Enter
             return      # untouched: re-parsing could change its type (#70)
         try:
-            value = json_safe(yaml.safe_load(event.value))
+            value = json_safe(yaml.safe_load(text))
         except yaml.YAMLError:
             self._paint("not valid YAML, Esc puts it back")
             return
@@ -373,9 +376,9 @@ def _param_line(key: str, value, manifest) -> str:
 
 
 class ParamFields(Vertical):
-    """The selected alternative's params: text, but for the one being
-    edited, which is the single ParamRow. A row per param cost ~5 ms each
-    to mount, and the demo's engines declare up to 272 (#271)."""
+    """The selected alternative's params: text, but for the one the single
+    ParamRow holds (the first, until the field moves). A row per param cost
+    ~5 ms each to mount, and the demo's engines declare up to 272 (#271)."""
 
     DEFAULT_CSS = """
     ParamFields { height: auto; }
@@ -387,45 +390,39 @@ class ParamFields(Vertical):
         self._node: "str | None" = None
         self._params: dict = {}
         self._manifest: dict = {}
-        self._editing: "int | None" = None    # which param the ParamRow holds
+        self._at = 0                # the param the ParamRow holds
 
     def compose(self):
         yield Static("", id="params-above")
         yield ParamRow()
         yield Static("", id="params-below")
 
-    def on_mount(self) -> None:
-        self._draw()
-
     def show(self, node: str, params: dict, manifest: dict) -> None:
         if node != self._node or list(params) != list(self._params):
-            self._editing = None
-        self._node, self._params = node, dict(params)
-        self._manifest = dict(manifest)
+            self._at = 0
+        self._node, self._params, self._manifest = node, params, manifest
         self._draw()
 
     def _draw(self) -> None:
-        if not self.is_mounted:
+        self.display = bool(self._params)
+        if not self._params:
             return
+        keys = _param_keys(self._params)
         lines = [_param_line(key, v, self._manifest[k]) for (k, v), key
-                 in zip(self._params.items(), _param_keys(self._params))]
-        above = self.query_one("#params-above", Static)
+                 in zip(self._params.items(), keys)]
+        i = self._at
+        self.query_one("#params-above", Static).update(
+            "\n".join([c("muted", "params")] + lines[:i]))
         below = self.query_one("#params-below", Static)
-        row = self.query_one(ParamRow)
-        i = len(lines) if self._editing is None else self._editing
-        above.update("\n".join([c("muted", "params")] + lines[:i]))
         below.update("\n".join(lines[i + 1:]))
         below.display = i + 1 < len(lines)
-        row.display = self._editing is not None
-        if self._editing is not None:
-            param = list(self._params)[i]
-            row.show(self._node, param, _param_keys(self._params)[i],
-                     self._params[param], self._manifest[param])
-        self.display = bool(self._params)
+        param = list(self._params)[i]
+        self.query_one(ParamRow).show(self._node, param, keys[i],
+                                      self._params[param], self._manifest[param])
 
     def edit(self, index: int) -> None:
-        """Put the ParamRow on param `index` and focus it."""
-        self._editing = index
+        """Move the field to param `index` and focus it."""
+        self._at = index
         self._draw()
         field = self.query_one(ParamRow).query_one(Input)
         field.focus()
@@ -434,7 +431,7 @@ class ParamFields(Vertical):
 
     def step(self, delta: int) -> bool:
         """Edit the next (or previous) param; False past either end."""
-        i = (self._editing or 0) + delta
+        i = self._at + delta
         if not 0 <= i < len(self._params):
             return False
         self.edit(i)
@@ -446,9 +443,8 @@ class ParamFields(Vertical):
 
     def on_click(self, event) -> None:
         # A click on a value starts editing it, as on a field.
-        above = self.query_one("#params-above", Static)
-        below = self.query_one("#params-below", Static)
-        for widget, first in ((above, -1), (below, (self._editing or 0) + 1)):
+        for widget, first in ((self.query_one("#params-above"), -1),
+                              (self.query_one("#params-below"), self._at + 1)):
             offset = event.get_content_offset(widget)
             if offset is not None and 0 <= first + offset.y < len(self._params):
                 self.edit(first + offset.y)

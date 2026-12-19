@@ -101,10 +101,10 @@ class AlternativesPanel(ListView):
                 await self.extend(
                     AlternativeRow(node, alt, alt.id == selected_id,
                                    id=f"alt-{j}")
-                    for j, alt in enumerate(alts) if j >= len(rows))
-            # Land on the selected alternative, else the first. Through
-            # None, so a row reused at the same index still posts its
-            # highlight (append() left the index at None, #112).
+                    for j, alt in enumerate(alts[len(rows):], len(rows)))
+            # Land on the selected alternative, else the first (#112).
+            # Through None, so a row reused at the same index still posts
+            # its highlight.
             self.index = None
             if alts:
                 self.index = next(
