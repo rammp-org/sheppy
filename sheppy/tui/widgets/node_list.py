@@ -32,32 +32,29 @@ def _status_markup(cell: RuntimeCell) -> str:
     return text
 
 
-# Widths of the fixed columns; NODE takes the rest. Keep in step with
-# NodeListHeader's CSS.
+# Widths of the fixed columns; NODE takes the rest. NodeListHeader repeats
+# them in CSS.
 _STATUS, _ALT, _HOST, _USAGE = 5, 14, 8, 9
 
 
 class NodeRow(ListItem):
-    """One row of the list, drawn by render(). A Label per column made each
-    row seven widgets, the list ~280 of the screen's ~480, and every layout
-    pass walks them all (#277)."""
+    """One row of the list, drawn by render() rather than a Label per column:
+    every layout pass walks every widget (#277)."""
 
     def __init__(self, name: str, alt: str = "—", host: str = "—",
                  status: str = "", **kwargs) -> None:
         super().__init__(**kwargs)
+        # alt_set: the alternative is selected, drawn green.
         self._cells = {"status": status, "name": name, "alt": alt,
-                       "host": host, "usage": ""}
-        self.alt_set = False        # the alternative is selected: green
+                       "host": host, "usage": "", "alt_set": False}
 
     def cell(self, column: str) -> str:
         """The column's text; markup for status."""
         return self._cells[column]
 
-    def set(self, alt_set: "bool | None" = None, **cells) -> None:
-        alt_set = self.alt_set if alt_set is None else alt_set
-        if alt_set == self.alt_set and cells.items() <= self._cells.items():
+    def set(self, **cells) -> None:
+        if cells.items() <= self._cells.items():
             return
-        self.alt_set = alt_set
         self._cells.update(cells)
         self.refresh()
 
@@ -68,7 +65,7 @@ class NodeRow(ListItem):
             Content.from_markup(cells["status"]).truncate(_STATUS, pad=True),
             Content.styled(cells["name"], "$foreground bold" if self.highlighted
                            else "$foreground").truncate(name, pad=True),
-            Content.styled(cells["alt"], "$success" if self.alt_set else ""
+            Content.styled(cells["alt"], "$success" if cells["alt_set"] else ""
                            ).truncate(_ALT, pad=True),
             Content(cells["host"]).truncate(_HOST, pad=True),
             Content(cells["usage"]).truncate(_USAGE, pad=True)])
@@ -77,8 +74,7 @@ class NodeRow(ListItem):
 class NodeListHeader(Horizontal):
     """Column-title row above the NodeList.
 
-    Textual scopes DEFAULT_CSS to the declaring widget, so the column widths
-    must be repeated here — keep them in step with NodeRow's widths.
+    Its CSS widths must match NodeRow's (_STATUS, _ALT, _HOST, _USAGE).
     """
 
     DEFAULT_CSS = """
@@ -111,7 +107,10 @@ class NodeList(ListView):
         padding: 0 1; background: $background;
         border-left: thick $background;
     }
-    NodeList > NodeRow { height: 1; color: $text-muted; }
+    NodeList > NodeRow, NodeList > NodeRow.-highlight,
+    NodeList:focus > NodeRow.-highlight {
+        height: 1; color: $text-muted;
+    }
     NodeList > ListItem.-highlight {
         background: $sel-bg; border-left: thick $accent;
     }

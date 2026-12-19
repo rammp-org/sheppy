@@ -79,7 +79,7 @@ async def test_set_selection_marks_alt_not_status():
         nl = app.query_one(NodeList)
         nl.set_selection({"camera": "real"})
         row = app.query_one("#node-0")
-        assert row.cell("alt") == "real" and row.alt_set
+        assert row.cell("alt") == "real" and row.cell("alt_set")
         assert "?" in app.query_one("#node-0").cell("status")
 
 
@@ -123,3 +123,22 @@ async def test_set_runtime_leaves_unchanged_rows_alone(monkeypatch):
         nl.set_runtime({"camera": RuntimeCell(st.Status.RUNNING,
                                               usage="4% 142M")})
         assert refreshed == ["node-0"]
+
+
+async def test_row_is_muted_with_the_cursor_on_it_and_draws_names_literally():
+    nodes = [Node(name="cam[bold]era", alternatives=[]), Node(name="b", alternatives=[])]
+
+    class _App(ThemedApp):
+        def compose(self) -> ComposeResult:
+            yield NodeList(nodes, {})
+
+    app = _App()
+    async with app.run_test() as pilot:
+        nl = app.query_one(NodeList)
+        nl.focus()
+        nl.index = 0
+        await pilot.pause()
+        cursor, other = app.query_one("#node-0"), app.query_one("#node-1")
+        assert cursor.highlighted
+        assert cursor.styles.color == other.styles.color
+        assert "cam[bold]era" in cursor.render().plain
