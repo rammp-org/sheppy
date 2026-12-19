@@ -1,7 +1,6 @@
 from textual.app import ComposeResult
-from textual.widgets import Label
 from sheppy.manifest import Node, Alternative
-from sheppy.tui.widgets.node_list import NodeList, RuntimeCell
+from sheppy.tui.widgets.node_list import NodeList, NodeRow, RuntimeCell
 from sheppy.tui.widgets import status as st
 from tests.tui.widgets._themed import ThemedApp
 
@@ -32,16 +31,16 @@ async def test_rows_show_name_alt_and_host():
     app = _Harness({"camera": "realsense"})
     async with app.run_test():
         row = app.query_one("#node-0")
-        assert "camera" in str(row.query_one(".col-name").content)
-        assert "realsense" in str(row.query_one(".col-alt").content)
-        assert "robot" in str(row.query_one(".col-host").content)
+        assert "camera" in row.cell("name")
+        assert "realsense" in row.cell("alt")
+        assert "robot" in row.cell("host")
 
 
 async def test_unselected_row_shows_dashes():
     app = _Harness({})
     async with app.run_test():
         row = app.query_one("#node-1")
-        assert "—" in str(row.query_one(".col-alt").content)
+        assert "—" in row.cell("alt")
 
 
 async def test_set_selection_updates_row():
@@ -49,7 +48,7 @@ async def test_set_selection_updates_row():
     async with app.run_test():
         app.query_one(NodeList).set_selection({"planner": "astar"})
         row = app.query_one("#node-1")
-        assert "astar" in str(row.query_one(".col-alt").content)
+        assert "astar" in row.cell("alt")
 
 
 async def test_set_runtime_renders_glyph_drift_and_usage():
@@ -61,17 +60,17 @@ async def test_set_runtime_renders_glyph_drift_and_usage():
                                   usage="3% 142M"),
             "planner": RuntimeCell(st.Status.CRASHED),
         })
-        row0 = str(app.query_one("#node-0 .col-status").content)
+        row0 = app.query_one("#node-0").cell("status")
         assert st.glyph(st.Status.RUNNING) in row0 and "Δ" in row0
-        assert "3% 142M" in str(app.query_one("#node-0 .col-usage").content)
-        row1 = str(app.query_one("#node-1 .col-status").content)
+        assert "3% 142M" in app.query_one("#node-0").cell("usage")
+        row1 = app.query_one("#node-1").cell("status")
         assert st.glyph(st.Status.CRASHED) in row1 and "Δ" not in row1
 
 
 async def test_rows_start_unknown_until_runtime_arrives():
     app = _Harness({})
     async with app.run_test():
-        assert "?" in str(app.query_one("#node-0 .col-status").content)
+        assert "?" in app.query_one("#node-0").cell("status")
 
 
 async def test_set_selection_marks_alt_not_status():
@@ -79,9 +78,9 @@ async def test_set_selection_marks_alt_not_status():
     async with app.run_test():
         nl = app.query_one(NodeList)
         nl.set_selection({"camera": "real"})
-        alt = app.query_one("#node-0 .col-alt")
-        assert str(alt.content) == "real" and alt.has_class("-set")
-        assert "?" in str(app.query_one("#node-0 .col-status").content)
+        row = app.query_one("#node-0")
+        assert row.cell("alt") == "real" and row.alt_set
+        assert "?" in app.query_one("#node-0").cell("status")
 
 
 async def test_arrow_nav_keeps_focus_and_emits_highlight():
@@ -96,30 +95,31 @@ async def test_arrow_nav_keeps_focus_and_emits_highlight():
 
 async def test_set_orphans_appends_divider_and_rows():
     app = _Harness(NODES)
-    async with app.run_test():
+    async with app.run_test() as pilot:
         nl = app.query_one(NodeList)
         await nl.set_orphans([{"node": "ghost", "state": "running",
                                "spec": {"alt_id": "old"}}])
-        labels = " ".join(str(l.content) for l in app.query("NodeList Label"))
-        assert "ghost" in labels and "old" in labels
+        await pilot.pause()                    # laid out: NODE has a width
+        rows = " ".join(r.render().plain for r in app.query(NodeRow))
+        assert "ghost" in rows and "old" in rows
         await nl.set_orphans([])               # idempotent clear
-        labels = " ".join(str(l.content) for l in app.query("NodeList Label"))
-        assert "ghost" not in labels
+        rows = " ".join(r.render().plain for r in app.query(NodeRow))
+        assert "ghost" not in rows
 
 
-async def test_set_runtime_leaves_unchanged_labels_alone(monkeypatch):
-    # Re-rendering a label that shows the same text is wasted work on every
+async def test_set_runtime_leaves_unchanged_rows_alone(monkeypatch):
+    # Re-rendering a row that shows the same text is wasted work on every
     # usage tick (#259).
     app = _Harness({})
     async with app.run_test():
         nl = app.query_one(NodeList)
         cells = {"camera": RuntimeCell(st.Status.RUNNING, usage="3% 142M")}
         nl.set_runtime(cells)
-        updated = []
-        monkeypatch.setattr(Label, "update",
-                            lambda self, text: updated.append(text))
+        refreshed = []
+        monkeypatch.setattr(NodeRow, "refresh",
+                            lambda self, *a, **k: refreshed.append(self.id))
         nl.set_runtime(cells)
-        assert updated == []
+        assert refreshed == []
         nl.set_runtime({"camera": RuntimeCell(st.Status.RUNNING,
                                               usage="4% 142M")})
-        assert updated == ["4% 142M"]
+        assert refreshed == ["node-0"]

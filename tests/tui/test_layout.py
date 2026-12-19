@@ -18,10 +18,9 @@ async def test_node_names_are_visible_on_common_terminal_widths(size):
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         pane = app.query_one("#nodes-pane")
-        name = app.query_one("#node-2 .col-name")      # arm_driver
-        assert str(name.content) == "arm_driver"
-        assert name.size.width >= len("arm_driver")
-        assert pane.region.contains_region(name.region)
+        row = app.query_one("#node-2")                  # arm_driver
+        assert pane.region.contains_region(row.region)
+        assert "arm_driver" in row.render().plain
         header = app.query_one("NodeListHeader .col-name")
         assert header.size.width >= len("NODE")
         assert app.is_running

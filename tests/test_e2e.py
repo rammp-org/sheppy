@@ -37,11 +37,11 @@ def site(tmp_path, monkeypatch):
 async def _wait_glyph(app, pilot, glyph, timeout=10.0):
     for _ in range(int(timeout / 0.1)):
         await pilot.pause(0.1)
-        if glyph in str(app.query_one("#node-0 .col-status").content):
+        if glyph in app.query_one("#node-0").cell("status"):
             return
     raise AssertionError(
         f"glyph {glyph!r} never appeared: "
-        f"{app.query_one('#node-0 .col-status').content!r}")
+        f"{app.query_one('#node-0').cell('status')!r}")
 
 
 async def test_select_space_run_stop_through_real_daemon(site):

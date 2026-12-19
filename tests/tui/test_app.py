@@ -20,10 +20,7 @@ async def test_node_list_renders():
     app = SheppyApp(_result())
     async with app.run_test() as pilot:
         nodes = app.query_one("#nodes")
-        # Rows now have multiple column Labels; join them.
-        text = "\n".join(
-            " ".join(str(l.content) for l in item.query("Label"))
-            for item in nodes.children)
+        text = "\n".join(row.render().plain for row in nodes.query("NodeRow"))
         assert "camera" in text and "planner" in text
 
 
@@ -51,7 +48,7 @@ async def test_selecting_alternative_updates_state_and_label():
         await pilot.press("enter")
         await pilot.pause()
         assert app.state.selected("camera") == "mock"
-        assert "mock" in str(app.query_one("#node-0 .col-alt").content)
+        assert "mock" in app.query_one("#node-0").cell("alt")
 
 
 async def test_enter_on_selected_alternative_deselects_it():
@@ -70,7 +67,7 @@ async def test_enter_on_selected_alternative_deselects_it():
         await pilot.press("enter")
         await pilot.pause()
         assert app.state.selected("camera") is None
-        assert str(app.query_one("#node-0 .col-alt").content) == "—"
+        assert app.query_one("#node-0").cell("alt") == "—"
         radios = " ".join(str(l.content) for l in
                           app.query("#alternatives .alt-main"))
         assert "◉" not in radios

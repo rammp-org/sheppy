@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass
 
 from textual.containers import Horizontal
+from textual.content import Content
 from textual.message import Message
 from textual.widgets import Label, ListItem, ListView
 
@@ -31,11 +32,53 @@ def _status_markup(cell: RuntimeCell) -> str:
     return text
 
 
+# Widths of the fixed columns; NODE takes the rest. Keep in step with
+# NodeListHeader's CSS.
+_STATUS, _ALT, _HOST, _USAGE = 5, 14, 8, 9
+
+
+class NodeRow(ListItem):
+    """One row of the list, drawn by render(). A Label per column made each
+    row seven widgets, the list ~280 of the screen's ~480, and every layout
+    pass walks them all (#277)."""
+
+    def __init__(self, name: str, alt: str = "—", host: str = "—",
+                 status: str = "", **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._cells = {"status": status, "name": name, "alt": alt,
+                       "host": host, "usage": ""}
+        self.alt_set = False        # the alternative is selected: green
+
+    def cell(self, column: str) -> str:
+        """The column's text; markup for status."""
+        return self._cells[column]
+
+    def set(self, alt_set: "bool | None" = None, **cells) -> None:
+        alt_set = self.alt_set if alt_set is None else alt_set
+        if alt_set == self.alt_set and cells.items() <= self._cells.items():
+            return
+        self.alt_set = alt_set
+        self._cells.update(cells)
+        self.refresh()
+
+    def render(self) -> Content:
+        name = max(0, self.content_size.width - _STATUS - _ALT - _HOST - _USAGE)
+        cells = self._cells
+        return Content("").join([
+            Content.from_markup(cells["status"]).truncate(_STATUS, pad=True),
+            Content.styled(cells["name"], "$foreground bold" if self.highlighted
+                           else "$foreground").truncate(name, pad=True),
+            Content.styled(cells["alt"], "$success" if self.alt_set else ""
+                           ).truncate(_ALT, pad=True),
+            Content(cells["host"]).truncate(_HOST, pad=True),
+            Content(cells["usage"]).truncate(_USAGE, pad=True)])
+
+
 class NodeListHeader(Horizontal):
     """Column-title row above the NodeList.
 
     Textual scopes DEFAULT_CSS to the declaring widget, so the column widths
-    must be repeated here — keep them in sync with NodeList's col classes.
+    must be repeated here — keep them in step with NodeRow's widths.
     """
 
     DEFAULT_CSS = """
@@ -68,18 +111,10 @@ class NodeList(ListView):
         padding: 0 1; background: $background;
         border-left: thick $background;
     }
-    NodeList > ListItem > Horizontal { height: 1; }
+    NodeList > NodeRow { height: 1; color: $text-muted; }
     NodeList > ListItem.-highlight {
         background: $sel-bg; border-left: thick $accent;
     }
-    NodeList > ListItem.-highlight .col-name { text-style: bold; }
-    /* Keep col widths in sync with NodeListHeader (DEFAULT_CSS is scoped). */
-    NodeList .col-status { width: 5; }
-    NodeList .col-name { width: 1fr; color: $foreground; }
-    NodeList .col-alt { width: 14; color: $text-muted; }
-    NodeList .col-host { width: 8; color: $text-muted; }
-    NodeList .col-usage { width: 9; color: $text-muted; }
-    NodeList .col-alt.-set { color: $success; }
     NodeList > ListItem.orphan-divider { color: $text-muted; padding: 0 1; }
     """
 
@@ -110,45 +145,28 @@ class NodeList(ListView):
             yield self._row(i, node)
 
     def _row(self, i, node):
+        row = NodeRow(node.name,
+                      status=_status_markup(RuntimeCell(st.Status.UNKNOWN)),
+                      id=f"node-{i}")
+        self._set_alt(row, node)
+        return row
+
+    def _set_alt(self, row, node) -> None:
         sel = self._selection.get(node.name)
         alt = _selected_alt(node, sel)
-        host = alt.machine if (alt and alt.machine) else "—"
-        return ListItem(
-            Horizontal(
-                Label(_status_markup(RuntimeCell(st.Status.UNKNOWN)),
-                      classes="col-status"),
-                Label(node.name, classes="col-name", markup=False),
-                Label(sel or "—", classes="col-alt -set" if sel else "col-alt",
-                      markup=False),
-                Label(host, classes="col-host", markup=False),
-                Label("", classes="col-usage", markup=False),
-            ),
-            id=f"node-{i}",
-        )
+        row.set(alt=sel or "—", host=alt.machine if (alt and alt.machine)
+                else "—", alt_set=bool(sel))
 
     def set_selection(self, selection) -> None:
         self._selection = dict(selection)
         for i, node in enumerate(self._manifest_nodes):
-            sel = self._selection.get(node.name)
-            alt = _selected_alt(node, sel)
-            host = alt.machine if (alt and alt.machine) else "—"
-            row = self.query_one(f"#node-{i}")
-            alt_label = row.query_one(".col-alt", Label)
-            alt_label.update(sel or "—")
-            alt_label.set_class(bool(sel), "-set")
-            row.query_one(".col-host", Label).update(host)
+            self._set_alt(self.query_one(f"#node-{i}", NodeRow), node)
 
     def set_runtime(self, cells: "dict[str, RuntimeCell]") -> None:
         for i, node in enumerate(self._manifest_nodes):
             cell = cells.get(node.name, RuntimeCell(st.Status.UNKNOWN))
-            row = self.query_one(f"#node-{i}")
-            for col, text in (
-                (".col-status", _status_markup(cell)),
-                (".col-usage", cell.usage),
-            ):
-                label = row.query_one(col, Label)
-                if label.content != text:
-                    label.update(text)
+            self.query_one(f"#node-{i}", NodeRow).set(
+                status=_status_markup(cell), usage=cell.usage)
 
     async def set_orphans(self, orphans: list) -> None:
         # Same orphans as last time (the usual status event): update the
@@ -158,10 +176,8 @@ class NodeList(ListView):
         if self._orphans_built \
                 and [p["node"] for p in orphans] == self._orphan_names:
             for row, p in zip(self.query(".orphan-row"), orphans):
-                cell = RuntimeCell(st.runtime(p["state"]))
-                row.query_one(".col-status", Label).update(
-                    _status_markup(cell))
-                row.query_one(".col-alt", Label).update(p["spec"]["alt_id"])
+                row.set(status=_status_markup(RuntimeCell(
+                    st.runtime(p["state"]))), alt=p["spec"]["alt_id"])
             return
         self._orphans_built = False
         n = len(self._manifest_nodes)
@@ -184,16 +200,9 @@ class NodeList(ListView):
             classes="orphan-divider", disabled=True)
         await self.append(divider)
         for i, p in enumerate(orphans):
-            cell = RuntimeCell(st.runtime(p["state"]))
-            await self.append(ListItem(
-                Horizontal(
-                    Label(_status_markup(cell), classes="col-status"),
-                    Label(p["node"], classes="col-name", markup=False),
-                    Label(p["spec"]["alt_id"], classes="col-alt",
-                          markup=False),
-                    Label("—", classes="col-host"),
-                    Label("", classes="col-usage"),
-                ),
+            await self.append(NodeRow(
+                p["node"], alt=p["spec"]["alt_id"],
+                status=_status_markup(RuntimeCell(st.runtime(p["state"]))),
                 id=f"orphan-{i}", classes="orphan-row"))
         self._orphans_built = True
 
