@@ -168,9 +168,12 @@ def parse_manifest(data: object) -> LoadResult:
 
 def load_manifest(path: str) -> LoadResult:
     import yaml
+    # libyaml's parser, where PyYAML was built with it: ~10x faster, and
+    # the demo's manifest took 125 ms to parse in Python (#273).
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     try:
         with open(path) as f:
-            raw = yaml.safe_load(f)
+            raw = yaml.load(f, Loader=loader)
     except FileNotFoundError:
         return LoadResult(None, [ValidationError("<file>", f"manifest not found: {path}")])
     except OSError as exc:              # a directory, no read permission (#100)
