@@ -45,6 +45,9 @@ async def _open(method: str, path: str):
     except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
         writer.close()
         return None
+    except BaseException:       # cancelled: don't leave the socket to GC
+        writer.close()
+        raise
     status, *fields = head.split("\r\n")
     if status.split(" ")[1:2] != ["200"]:
         writer.close()
@@ -59,9 +62,9 @@ class Follower:
     """Stands in for the follower's asyncio Process, as far as the
     supervisor uses one: returncode, kill(), terminate(), communicate()."""
 
-    def __init__(self, writer, pump) -> None:
+    def __init__(self, writer, pump, fd: "int | None" = None) -> None:
         self.returncode = None
-        self._writer = writer
+        self._writer, self._fd = writer, fd
         self._task = asyncio.ensure_future(pump)
         self._task.add_done_callback(self._done)
 
@@ -69,6 +72,8 @@ class Follower:
         if self.returncode is None:
             self.returncode = -9 if task.cancelled() else 0
         self._writer.close()
+        if self._fd is not None:    # here: a pump killed unstarted never
+            os.close(self._fd)      # runs its own cleanup
 
     def kill(self) -> None:
         if self.returncode is None:
@@ -127,15 +132,18 @@ async def logs(argv: list, fd: int) -> "Follower | None":
         try:
             if ctype.endswith("raw-stream"):           # a tty container
                 while chunk := await reader.read(65536):
-                    os.write(out, chunk)
+                    _write_all(out, chunk)
             else:      # frames: stream byte, 3 zero bytes, big-endian size
                 while True:
                     _, size = struct.unpack(">BxxxL",
                                             await reader.readexactly(8))
-                    os.write(out, await reader.readexactly(size))
+                    _write_all(out, await reader.readexactly(size))
         except (OSError, asyncio.IncompleteReadError):
             pass
-        finally:
-            os.close(out)
         return b""
-    return Follower(writer, pump())
+    return Follower(writer, pump(), out)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    while data:
+        data = data[os.write(fd, data):]

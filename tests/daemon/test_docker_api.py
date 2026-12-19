@@ -142,3 +142,20 @@ async def test_other_commands_keep_the_cli(dockerd):
 
 async def test_no_socket_keeps_the_cli(dockerd):
     assert await docker_api.wait(["docker", "wait", "c"]) is None
+
+
+async def test_a_follower_killed_before_it_runs_closes_its_fd(dockerd,
+                                                              tmp_path):
+    start, routes, _ = dockerd
+    await start()
+    routes["GET /containers/c/logs"] = (
+        200, "application/vnd.docker.multiplexed-stream", [], True)
+    fd = os.open(tmp_path / "run.log", os.O_WRONLY | os.O_CREAT)
+    proc = await docker_api.logs(["docker", "logs", "-f", "--tail", "1", "c"],
+                                 fd)
+    os.close(fd)
+    dup = proc._fd
+    proc.kill()                     # same loop turn: the pump never started
+    await asyncio.sleep(0.05)
+    with pytest.raises(OSError):
+        os.fstat(dup)

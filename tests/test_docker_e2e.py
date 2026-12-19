@@ -110,6 +110,9 @@ def _docker_children():
 
 async def test_followed_over_the_socket_not_by_cli_processes(tmp_path):
     # Two Go CLIs per container cost ~18 MB (#285).
+    from sheppy.daemon import docker_api
+    if docker_api._local_socket() is None:
+        pytest.skip("docker is not on the default local socket")
     name = "sheppy-e2e-api"
     alt = Alternative(id="alpine", kind="docker", raw={"container": {
         "image": "alpine:3", "pull_policy": "missing",
