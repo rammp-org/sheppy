@@ -143,6 +143,22 @@ def test_default_pulls_before_run(tmp_path, pull_ok, cached, rc, logged, ran):
         if ran else [])
 
 
+@pytest.mark.parametrize("pull_ok,cached,rc,pulled", [
+    (True, True, 0, False),
+    (True, False, 0, True),
+    (False, False, 1, True),
+])
+def test_a_digest_is_pulled_only_when_missing(tmp_path, pull_ok, cached, rc,
+                                              pulled):
+    # A digest can't change: pulling one already here is a registry round
+    # trip for nothing (#275)
+    image = "org/perc@sha256:" + "0" * 64
+    p, calls = run_start(tmp_path, {"image": image}, pull_ok, cached)
+    assert p.returncode == rc
+    assert any(c.startswith("pull") for c in calls) == pulled
+    assert any(c.startswith("run") for c in calls) == (rc == 0)
+
+
 def test_prefer_latest_is_the_default_pull(tmp_path):
     def start(container):
         return DockerLauncher().launch(alt(container=container), {},

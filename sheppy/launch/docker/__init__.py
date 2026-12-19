@@ -12,6 +12,11 @@ _PULL = ('docker pull ${1:+--platform "$1"} "$2" >&2 || {'
          ' docker image inspect "$2" >/dev/null 2>&1 || exit 1;'
          ' echo "sheppy: could not pull $2; using the cached image" >&2; };'
          ' shift 2; exec "$@"')
+# An image pinned by digest can't change, so pulling one already here is
+# a registry round trip for nothing: pull it only when it is missing (#275).
+_PULL_DIGEST = ('docker image inspect "$2" >/dev/null 2>&1 ||'
+                ' docker pull ${1:+--platform "$1"} "$2" >&2 || exit 1;'
+                ' shift 2; exec "$@"')
 
 
 class DockerLauncher:
@@ -84,7 +89,8 @@ class DockerLauncher:
         start = (["docker", "run", "-d", "--name", name] + flags
                  + [image] + command)
         if service.get("pull_policy") in (None, "prefer_latest"):
-            start = (["sh", "-c", _PULL, "sh", service.get("platform") or "",
+            pull = _PULL_DIGEST if "@sha256:" in image else _PULL
+            start = (["sh", "-c", pull, "sh", service.get("platform") or "",
                       image, "docker", "run", "--pull", "never"] + start[2:])
         return LaunchDescriptor.detached(
             name, start=start,
