@@ -39,12 +39,12 @@ class StatusFooter(Horizontal):
     """
 
     def compose(self):
+        # Inverse-video key reads as a keycap in a single-row footer (a
+        # bordered box would need 3 rows). Label stays muted. One Static per
+        # keymap: every layout pass walks every widget (#283).
         for keys, cls in ((KEYMAP, "keys"), (PARAM_KEYMAP, "param-keys")):
-            for key, label in keys:
-                # Inverse-video key reads as a keycap in a single-row footer
-                # (a bordered box would need 3 rows). Label stays muted.
-                keycap = f"[reverse] {key} [/]"
-                yield Static(f"{keycap} {c('muted', label)}", classes=cls)
+            yield Static(" ".join(f"[reverse] {key} [/] {c('muted', label)}"
+                                  for key, label in keys), classes=cls)
         yield Static("", id="sf-spring")
         yield Static(c("muted", "sheppyd ○ offline"), id="sf-daemon")
 
