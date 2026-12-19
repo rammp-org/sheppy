@@ -6,6 +6,8 @@ import resource
 import signal
 import time
 
+from sheppy.daemon import docker_api
+
 LAUNCHING = "launching"
 RUNNING = "running"
 STOPPING = "stopping"
@@ -253,8 +255,9 @@ def _parse_exit(out: bytes) -> "int | None":
 
 class DetachedSupervisor(Supervised):
     """Supervises a unit that outlives the process that started it (a
-    container, a transient service). Driven entirely by the descriptor's
-    command-set; the daemon learns no runtime specifics."""
+    container, a transient service). Driven by the descriptor's command-set;
+    the one runtime it knows is docker, whose followers docker_api serves
+    from the socket."""
 
     def __init__(self, spec, cfg, log, on_state) -> None:
         super().__init__(spec, cfg, log, on_state)
@@ -330,6 +333,9 @@ class DetachedSupervisor(Supervised):
     async def _open_logs(self, fd) -> None:
         if not self._logs_cmd:
             return
+        self._logs_proc = await docker_api.logs(self._logs_cmd, fd)
+        if self._logs_proc is not None:
+            return
         try:
             self._logs_proc = await asyncio.create_subprocess_exec(
                 *self._logs_cmd, stdout=fd, stderr=fd,
@@ -375,8 +381,9 @@ class DetachedSupervisor(Supervised):
             self._watch() if self._watch_cmd else self._poll())
 
     async def _watch(self) -> None:
+        proc = await docker_api.wait(self._watch_cmd)
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = proc or await asyncio.create_subprocess_exec(
                 *self._watch_cmd, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 stdin=asyncio.subprocess.DEVNULL)
