@@ -1,6 +1,9 @@
 import asyncio
+from dataclasses import replace
+
 import pytest
 
+from sheppy.launch import resolve
 from sheppy.manifest import load_manifest
 from sheppy.tui.app import SheppyApp
 from sheppy.tui.daemon_modals import ConvergeModal
@@ -65,6 +68,45 @@ def test_drift_names_the_reason(selected, running, reason):
     if selected:
         app.state.select("camera", selected)
     assert app._drift(app.manifest.node("camera"), running) == reason
+
+
+def test_drift_resolves_again_only_when_the_params_change(monkeypatch):
+    # _drift runs for every running node on each status refresh (#279).
+    real, calls = resolve, []
+
+    def counting(*a, **kw):
+        calls.append(a[1])
+        return real(*a, **kw)
+
+    monkeypatch.setattr("sheppy.tui.app.resolve", counting)
+    app = SheppyApp(load_manifest(MANIFEST), path=MANIFEST)
+    app.state.select("camera", "realsense")
+    node = app.manifest.node("camera")
+    running = payload("camera", "running", alt="realsense")
+    assert app._drift(node, running) is None
+    assert app._drift(node, running) is None
+    assert calls == ["camera"]
+    app.state.override("camera", "enable_depth", False)
+    assert app._drift(node, running) == "params changed"
+    assert calls == ["camera", "camera"]
+
+
+def test_drift_follows_a_command_that_changed_since_it_was_resolved(
+        monkeypatch):
+    # e.g. its compose file was edited, then the node relaunched with it.
+    app = SheppyApp(load_manifest(MANIFEST), path=MANIFEST)
+    app.state.select("camera", "realsense")
+    node = app.manifest.node("camera")
+    assert app._drift(node, payload("camera", "running",
+                                    alt="realsense")) is None
+    relaunched = _relaunched_differently()
+    spec, _ = resolve(app.manifest, "camera", node.alternatives[0],
+                      app.state.effective_params("camera"))
+    monkeypatch.setattr("sheppy.tui.app.resolve", lambda *a, **kw: (
+        replace(spec, descriptor=replace(
+            spec.descriptor,
+            start=relaunched["spec"]["descriptor"]["start"])), []))
+    assert app._drift(node, relaunched) is None
 
 
 async def test_converge_node_survives_launcher_raising(monkeypatch):
